@@ -1,9 +1,8 @@
 """
 engine.worker_budget
 ===================
-Memory caps for every worker pool (W8p S4), on top of the run's memory
-budget and growth baseline (``final_integral.run_growth_scope`` /
-``run_budget``, audit W8):
+Memory caps for every worker pool, on top of the run's memory budget and
+growth baseline (``final_integral.run_growth_scope`` / ``run_budget``):
 
 * :func:`budget_left` -- what the run's budget still allows: the budget
   minus the process's growth since the run started (``None``: no limit).
@@ -87,7 +86,8 @@ def workers_that_fit(n, per_worker, counter=None):
     n_fit = max(1, min(n, fit))
     if n_fit < n and counter:
         from engine.integration.time_domain import final_integral as FI
-        FI._RUNTIME_COUNTERS[counter] = FI._RUNTIME_COUNTERS.get(counter, 0) + 1
+        C = FI._RUNTIME_COUNTERS
+        C[counter] = C.get(counter, 0) + 1
     return n_fit, left // n_fit
 
 
