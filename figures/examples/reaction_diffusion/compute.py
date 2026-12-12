@@ -4,7 +4,7 @@
     sage -python compute.py sim <n_x> <dt> <lam> [taus]    -> data/sim_nx<n_x>_lam<lam>[_tau].json
     sage -python compute.py sims                           -> every simulation the figure uses
 
-Two loops need SPATIAL_MEM_BUDGET_GB=20 (the chambers take 9-13 GB; the default 6 GB guard refuses).
+Two loops need SPATIAL_MEM_BUDGET_GB=20 (the chambers take 9-13 GB; the default guard, max(6 GB, RAM / 4), refuses below ~52 GB of RAM).
 Costs on an Apple M-series laptop (v0.4.0): eq1 and tau1 about 10 s; eq2 30-60 min per pair; tau2 about 6 h.
 The simulations take about 1 h in total (most of it the three n_x = 512 runs)."""
 import os, sys, json, time

@@ -313,11 +313,11 @@ def test_k3_slices_are_the_sum_of_the_per_ell_slices(model):
 # ═══════════════════════════════════════════════════════════════════════
 
 def test_budget_parsing(monkeypatch):
-    # unset: min(6 GB, 0.6 x RAM - this process) (item 53); a large machine
+    # unset: min(max(6 GB, RAM / 4), 0.6 x RAM - this process); a large machine
     monkeypatch.setattr(FI, '_ram_bytes', lambda: 64e9)
     monkeypatch.setattr(FI, 'process_footprint_bytes', lambda: 1e9)
     f = FI.phase_j_mem_budget_bytes
-    assert f({}) == 6e9
+    assert f({}) == 16e9
     assert f({'PHASE_J_MEM_BUDGET_GB': '0.5'}) == 0.5e9
     for off in ('off', 'inf', 'none', 'unlimited'):
         assert f({'PHASE_J_MEM_BUDGET_GB': off}) is None
@@ -338,7 +338,7 @@ def test_estimate_is_recorded_and_default_budget_passes(monkeypatch, model):
     est = r['phase_j_memory']
     assert est['tuples'] == 4_374 and est['tuples_unpruned'] == 393_903
     assert est['bytes'] == 4_374 * FI.PLAN_BYTES_PER_TUPLE
-    assert est['budget_bytes'] == 6e9
+    assert est['budget_bytes'] == 16e9
     assert 0 < est['built_tuples'] <= est['tuples']
     an = r.get('analysis')
     if an is not None:
