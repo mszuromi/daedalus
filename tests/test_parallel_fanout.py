@@ -33,13 +33,23 @@ POINTS = [(0.0, t) for t in (-2.31, -0.7, 0.0, 0.43, 1.9, 3.3)]
 @pytest.fixture(scope='module')
 def td():
     """ou_quartic k=2 to two loops: several diagrams, all on the state-space
-    route (the default engine)."""
+    route (the default engine).
+
+    The saddle is 0 here, so most two-loop diagrams are exactly 0 and a
+    normal run drops them before Phase J (``saddle_zero_filter``), leaving
+    too few for the spawn path.  The fixture turns that drop off: every
+    diagram then reaches Phase J and the batch has enough of them."""
     model, _ = dd.load_model('ou_quartic')
-    res = compute_cumulants(model, k=2, max_ell=2,
-                            external_fields=[('dx', 1), ('dx', 1)],
-                            parameters={'mu': 1.0, 'eps': 0.02, 'D': 1.0},
-                            tau_grid=[0.0, 0.5], parallel=False,
-                            use_cache=False, verbose=False)
+    saved = FI.saddle_zero_filter
+    FI.saddle_zero_filter = lambda *a, **k: None
+    try:
+        res = compute_cumulants(model, k=2, max_ell=2,
+                                external_fields=[('dx', 1), ('dx', 1)],
+                                parameters={'mu': 1.0, 'eps': 0.02, 'D': 1.0},
+                                tau_grid=[0.0, 0.5], parallel=False,
+                                use_cache=False, verbose=False)
+    finally:
+        FI.saddle_zero_filter = saved
     tds = [t for _, t in sorted(res['phase_j_by_ell'].items()) if t]
     td = max(tds, key=lambda t: sum(1 for g in t['groups']
                                     if g.get('contribution') is not None))
