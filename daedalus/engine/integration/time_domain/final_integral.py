@@ -5103,8 +5103,9 @@ def saddle_zero_filter(propagator_data, num_params, external_fields,
       e.g. ``2*g*ystar`` at ``ystar = 0``) -- an exact zero, never a
       floating-point threshold or a cancellation;
     * the product of the vertex coefficients passes the zero exit's own
-      numeric test (:func:`_prefactor_exact_zero`), and the product of the
-      nonzero factors with the largest combinatorial weight cannot overflow.
+      numeric test (:func:`_prefactor_exact_zero`), and no partial product
+      of the nonzero factors and the largest combinatorial weight can
+      overflow, in any order (the logs of the factors above 1 are summed).
     """
     if not num_params or external_fields is None or _SUBSET_HOOK is not None:
         return None
@@ -5148,7 +5149,10 @@ def saddle_zero_filter(propagator_data, num_params, external_fields,
                         else:
                             kind = 'finite'
                             if val != 0:
-                                logv = math.log(abs(val))
+                                # only factors > 1 can push a partial
+                                # product to inf, in any order of the
+                                # multiplication
+                                logv = max(0.0, math.log(abs(val)))
                         n_legs = (len(getattr(vt, 'response_legs', ()) or ())
                                   + len(getattr(vt, 'physical_legs', ())
                                         or ()))

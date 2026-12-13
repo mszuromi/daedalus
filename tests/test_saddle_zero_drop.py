@@ -180,3 +180,48 @@ def test_filter_off_without_zero_values_or_with_a_subset_hook(monkeypatch):
     assert FI.saddle_zero_filter(pd, zero, ext) is not None
     monkeypatch.setattr(FI, '_SUBSET_HOOK', lambda payload: None)
     assert FI.saddle_zero_filter(pd, zero, ext) is None
+
+
+def _run_kw(model, drop, monkeypatch, **kw):
+    if not drop:
+        monkeypatch.setattr(FI, 'saddle_zero_filter', lambda *a, **k: None)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return AC.compute_cumulants(
+                model, k=2, max_ell=1, tau_grid=_TAU, use_cache=True,
+                parallel=False, verbose=False, **kw)
+    finally:
+        if not drop:
+            monkeypatch.undo()
+
+
+@pytest.mark.parametrize('h,ext', [(0.4, [('dx', 1)] * 2),
+                                   (None, [('dx', 1), ('dy', 1)])])
+def test_discard_mode_releases_the_dropped_diagrams_too(monkeypatch, h, ext):
+    """Under evaluate-and-discard the dropped diagrams look released, as the
+    zero exit's were; an ell whose diagrams are all 0 (``<x y>`` at a zero
+    saddle) keeps one in Phase J, so it refuses off the points as before."""
+    model = _cross_quartic(h)
+    on = _run_kw(model, True, monkeypatch, external_fields=ext,
+                 discard=True)
+    off = _run_kw(model, False, monkeypatch, external_fields=ext,
+                  discard=True)
+    assert sum(on['phase_j_engine']['zero_diagrams_dropped'].values()) > 0
+    assert _bits(on['C_tau']) == _bits(off['C_tau'])
+    for ell, pj_off in off['phase_j_by_ell'].items():
+        pj_on = on['phase_j_by_ell'][ell]
+        assert _bits(on['C_tau_by_ell'][ell]) == _bits(off['C_tau_by_ell'][ell])
+        assert ([(g['kernel_id'], getattr(g['contribution'], 'discarded', False))
+                 for g in pj_on['groups']]
+                == [(g['kernel_id'], getattr(g['contribution'], 'discarded', False))
+                    for g in pj_off['groups']])
+        for key in ('diagrams', 'refunded', 'kept_for_delta', 'switched_at'):
+            assert pj_on['discard'][key] == pj_off['discard'][key], key
+        rows_on, nums_on = pj_on['eval_per_diagram_batch'](
+            [(0.0, t) for t in _TAU[:2]])
+        rows_off, nums_off = pj_off['eval_per_diagram_batch'](
+            [(0.0, t) for t in _TAU[:2]])
+        assert _bits(rows_on) == _bits(rows_off) and nums_on == nums_off
+        for res in (on, off):                    # off the points: refused
+            with pytest.raises(Exception, match='discard'):
+                res['phase_j_by_ell'][ell]['total_C'](0.0, 0.123)

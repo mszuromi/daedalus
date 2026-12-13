@@ -25,7 +25,12 @@ Phase J would have returned exactly 0 for each such diagram, so **every value is
 - `phase_j_by_ell[ell]['groups']` keeps one entry per diagram. A dropped one has the zero exit's contribution,
   and `eval_per_diagram_batch` gives its column. Per-diagram indices (`kernel_id`, the δ records'
   `diagram_index`) still number the records of that ell.
-- `result['phase_j_engine']['zero_diagrams_dropped']` counts the dropped diagrams per loop order. The memory
-  pre-pass reports `n_zero_dropped`.
+- Under evaluate-and-discard (`discard=True`, or `'auto'` once it switches on), a dropped diagram's callable is
+  released, as the zero exit's was, and the discard counts include it. A loop order whose diagrams are all 0
+  keeps one of them in Phase J, so its result behaves as before, including the refusal off the evaluated points.
+- `result['phase_j_engine']['zero_diagrams_dropped']` counts the dropped diagrams per loop order.
+- The memory pre-pass (`result['phase_j_memory']`) no longer charges the dropped diagrams, which build nothing.
+  Its `n_diagrams`, byte counts and worst-diagram index now cover the diagrams Phase J integrates, and it
+  reports `n_zero_dropped`.
 - A run with no parameter equal to 0, such as a nonzero saddle, drops nothing. So does a run with a
   `_SUBSET_HOOK` installed.

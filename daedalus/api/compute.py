@@ -903,6 +903,23 @@ def _restore_zero_diagrams(td_result, positions, n_all, ell, n_ext):
                 'subset_m_values': []})
             which.append(None)
     td_result['groups'] = full
+    info = td_result.get('discard')
+    if isinstance(info, dict) and info.get('switched_at') is not None:
+        # evaluate-and-discard released every diagram of the pass (those
+        # built before a deferred switch at the switch): a zero diagram's
+        # values were 0 at the points and its callable was released too
+        from daedalus.engine.integration.time_domain.pipeline import (
+            _discarded_callable)
+        for p, (g, gi) in enumerate(zip(full, which)):
+            fn = g.get('contribution')
+            if gi is None or getattr(fn, 'discarded', False):
+                g['contribution'] = _discarded_callable(p)
+        n_zero = n_all - len(kept)
+        info['diagrams'] = info.get('diagrams', 0) + n_zero
+        info['refunded'] = info.get('refunded', 0) + n_zero
+        sa = info['switched_at']
+        if isinstance(sa, int) and 0 <= sa < len(positions):
+            info['switched_at'] = positions[sa]
     inner = td_result.get('eval_per_diagram_batch')
     if callable(inner):
         # per group with a contribution, in order: a column of the inner
@@ -3244,6 +3261,14 @@ def _run_phase_j(state):
             })
             phase_j_records.append(diagram_records[-1])
             positions.append(pos)
+        if n_zero and not positions:
+            # every diagram of this ell is 0: its first one still goes to
+            # Phase J (classified on this read; the zero exit takes it), so
+            # the ell's Phase J result is the one of a run without the drop
+            # (under evaluate-and-discard, the same refusal off the points)
+            phase_j_records.append(diagram_records[-n_zero])
+            positions.append(0)
+            n_zero -= 1
         zero_dropped_by_ell[ell] = n_zero
     if verbose and any(zero_dropped_by_ell.values()):
         print(f'  {sum(zero_dropped_by_ell.values())} of '
@@ -3380,7 +3405,7 @@ def _run_phase_j(state):
         C_tau_by_ell    = {}
         for ell in sorted(unique_by_ell.keys()):
             records_ell = [r for r in phase_j_records if r['ell'] == ell]
-            if not records_ell and not zero_dropped_by_ell.get(ell):
+            if not records_ell:
                 # No diagrams at this ell (e.g. tree-level for some
                 # subset configs).  Contribute zero.
                 total_C_by_ell[ell] = (lambda *t: 0.0 + 0.0j)
