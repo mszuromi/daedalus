@@ -50,7 +50,9 @@ each warns once and is ignored.  The public entry point is
 callable evaluates the diagram.
 """
 
+import cmath
 import math
+import operator as _operator
 import os as _os
 import itertools
 import functools as _functools
@@ -5043,6 +5045,149 @@ def _zero_exit_applies(typed_diagram, propagator_data, cp, external_fields,
     except Exception:
         return False
     return bool(zero)
+
+
+def _structural_zero(e, zero_names):
+    """True iff ``e`` (SR) is 0 in exact arithmetic once the symbols named in
+    ``zero_names`` are set to 0, by its structure alone: such a symbol, a
+    literal 0, a product with such a factor, a positive power of one, or a
+    sum of such terms.  No numeric evaluation, so no cancellation between
+    nonzero floats can count as a zero."""
+    if e.is_symbol():
+        return str(e) in zero_names
+    if e.is_numeric():
+        return bool(e.is_zero())
+    op = e.operator()
+    args = e.operands()
+    if op is _sr_mul_op or op is _operator.mul:
+        return any(_structural_zero(a, zero_names) for a in args)
+    if op is _sr_add_op or op is _operator.add:
+        return all(_structural_zero(a, zero_names) for a in args)
+    if op is _operator.pow:
+        base, ex = args
+        try:
+            positive = bool(ex.is_numeric() and ex.is_real() and ex > 0)
+        except Exception:
+            positive = False
+        return positive and _structural_zero(base, zero_names)
+    return False
+
+
+#: a diagram is dropped before classification only while the log of the
+#: largest product its prefactor can form stays below this (an overflow of
+#: the other factors to inf would make ``0 * inf`` a NaN in the full path)
+_SADDLE_ZERO_LOG_MAX = 600.0
+
+
+def saddle_zero_filter(propagator_data, num_params, external_fields,
+                       time_dependent_params=()):
+    """A predicate ``typed_diagram -> bool`` that is True for the diagrams
+    whose prefactor is exactly 0 at the run's parameter values (the
+    mean-field saddle included), or ``None`` when no diagram of the run can
+    be dropped this way.
+
+    The predicate is evaluated BEFORE ``classify_coefficient_factors`` (it
+    needs no automorphism group): a diagram it accepts is one
+    ``integrate_diagram`` would return through the zero-prefactor exit
+    (:func:`_zero_exit_applies`), so leaving it out of Phase J changes no
+    value.  It accepts a diagram only when all of these hold:
+
+    * the conditions of :func:`_zero_exit_applies` that do not involve the
+      prefactor (``external_fields`` matches the leaves, no
+      ``ConvVertexType`` vertex, no noise source with ``cumulant_specs``,
+      pole data present and complete) and no ``_SUBSET_HOOK`` is installed;
+    * every vertex coefficient is a closed form in the symbols of
+      ``num_params``, none of them time dependent, with a finite value;
+    * at least one vertex coefficient is 0 STRUCTURALLY once the symbols
+      whose value is exactly 0 are set to 0 (:func:`_structural_zero`:
+      e.g. ``2*g*ystar`` at ``ystar = 0``) -- an exact zero, never a
+      floating-point threshold or a cancellation;
+    * the product of the vertex coefficients passes the zero exit's own
+      numeric test (:func:`_prefactor_exact_zero`), and the product of the
+      nonzero factors with the largest combinatorial weight cannot overflow.
+    """
+    if not num_params or external_fields is None or _SUBSET_HOOK is not None:
+        return None
+    try:
+        vals = {str(k): complex(v) for k, v in num_params.items()}
+    except (TypeError, ValueError):
+        return None
+    zero_names = frozenset(n for n, v in vals.items() if v == 0)
+    if not zero_names:
+        return None
+    try:
+        pole_vals = propagator_data.get('pole_vals')
+        C_mats = propagator_data.get('C_mats')
+        if not len(pole_vals or ()):
+            return None
+        if C_mats is None or len(C_mats) < len(pole_vals):
+            return None
+    except (AttributeError, TypeError):
+        return None
+    prefixes = tuple(time_dependent_params or ())
+    n_ext = len(external_fields)
+    vertex_memo = {}        # id(vtype) -> (vtype, kind, log|value|)
+    product_memo = {}       # sorted vtype ids -> (vtypes, exit test)
+
+    def vertex_kind(vt):
+        hit = vertex_memo.get(id(vt))
+        if hit is not None and hit[0] is vt:
+            return hit[1], hit[2]
+        kind, logv = 'bad', 0.0
+        if not isinstance(vt, ConvVertexType) and not (
+                isinstance(vt, NoiseSourceType) and vt.cumulant_specs):
+            try:
+                c = -SR(vt.coefficient)
+                names = [str(s) for s in c.variables()]
+                if all(n in vals and not n.startswith(prefixes)
+                       for n in names):
+                    val = complex(CDF(numeric_subs(c, num_params)))
+                    if cmath.isfinite(val):
+                        if _structural_zero(c, zero_names):
+                            kind = 'zero'
+                        else:
+                            kind = 'finite'
+                            if val != 0:
+                                logv = math.log(abs(val))
+                        n_legs = (len(getattr(vt, 'response_legs', ()) or ())
+                                  + len(getattr(vt, 'physical_legs', ())
+                                        or ()))
+                        logv += math.lgamma(n_legs + 1)
+            except Exception:
+                kind = 'bad'
+        vertex_memo[id(vt)] = (vt, kind, logv)
+        return kind, logv
+
+    def drop(td):
+        try:
+            leaves = td.prediagram[2]
+            if len(leaves) != n_ext:
+                return False
+            vtypes = list(td.vertex_assignments.values())
+        except Exception:
+            return False
+        any_zero, log_sum = False, 0.0
+        for vt in vtypes:
+            kind, logv = vertex_kind(vt)
+            if kind == 'bad':
+                return False
+            any_zero = any_zero or kind == 'zero'
+            log_sum += logv
+        if not any_zero or log_sum >= _SADDLE_ZERO_LOG_MAX:
+            return False
+        key = tuple(sorted(id(vt) for vt in vtypes))
+        hit = product_memo.get(key)
+        if hit is None or any(a is not b for a, b in zip(
+                hit[0], sorted(vtypes, key=id))):
+            prod = SR(1)
+            for vt in vtypes:
+                prod = prod * (-SR(vt.coefficient))
+            hit = (tuple(sorted(vtypes, key=id)),
+                   _prefactor_exact_zero(prod, num_params))
+            product_memo[key] = hit
+        return hit[1]
+
+    return drop
 
 
 def _zero_exit_result(D, leaves, ext_time_vars, diag_serial, rerun):

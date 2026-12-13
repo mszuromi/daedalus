@@ -82,6 +82,19 @@ def _run(key, k, ell, ext_field='dx', model=None, **kw):
     return out, dict(FI._RUNTIME_COUNTERS)
 
 
+@contextlib.contextmanager
+def _no_early_drop():
+    """Phase J sees every diagram, the exactly-zero ones included (the
+    early drop before classification, ``FI.saddle_zero_filter``, is off), so
+    the zero-prefactor exit is what takes them."""
+    orig = FI.saddle_zero_filter
+    FI.saddle_zero_filter = lambda *a, **k: None
+    try:
+        yield
+    finally:
+        FI.saddle_zero_filter = orig
+
+
 def _same(a, b):
     return (set(a) == set(b)
             and all(np.array_equal(a[k], b[k]) for k in a))
@@ -112,7 +125,7 @@ def captured_ou():
 
     PL.integrate_diagram = spy
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), _no_early_drop():
             AC.compute_cumulants(
                 _model('ou_quartic'), k=2, max_ell=2, tau_grid=_TAUS,
                 use_cache=True, parallel=False, verbose=False,
@@ -143,7 +156,13 @@ def test_l1_fires_and_two_runs_agree(key, k, ell):
     again, _c = _run(key, k, ell)
     assert _same(on, again)
     _frozen_close(f'l1|{key}|{k}|{ell}|', on)
-    assert c_on['setup_zero_exit'] > 0                 # it fired
+    # the exactly-zero diagrams leave before Phase J; with that off, the
+    # zero exit takes them, with the same values and per-diagram slots
+    assert c_on['setup_zero_exit'] == 0
+    with _no_early_drop():
+        off, c_off = _run(key, k, ell)
+    assert _same(on, off)
+    assert c_off['setup_zero_exit'] > 0                # it fired
 
 
 def _two_field_ou():
@@ -173,7 +192,8 @@ def test_l1_counts_on_the_two_field_ou(monkeypatch):
     prefactor); an inline plain model, so it runs in every checkout."""
     m = _two_field_ou()
     _run('two_field_ou', 2, 1, model=m)
-    _on, c = _run('two_field_ou', 2, 1, model=m)
+    with _no_early_drop():
+        _on, c = _run('two_field_ou', 2, 1, model=m)
     assert c['setup_zero_exit'] > 10
 
 
