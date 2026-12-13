@@ -878,18 +878,25 @@ from daedalus.engine.integration.time_domain._light import (  # noqa: E402,F401
 
 # ── the default memory budget ───────────────────────────────────
 # A fixed 6 GB is more than a small machine can give one run on top of the
-# Python + Sage baseline.  With the variable unset the budget is
-#     min(MEM_BUDGET_CAP_GB, MEM_BUDGET_RAM_FRACTION x RAM - this process now)
+# Python + Sage baseline, and less than a large machine can: the shipped cells
+# (2,4) and (5,2) need 10-13 GB of prediagram records alone.  With the
+# variable unset the budget is
+#     min(cap, MEM_BUDGET_RAM_FRACTION x RAM - this process now),
+#     cap = max(MEM_BUDGET_CAP_GB, MEM_BUDGET_CAP_RAM_FRACTION x RAM)
 # and at least max(MEM_BUDGET_FLOOR_GB, MEM_BUDGET_FLOOR_RAM_FRACTION x RAM)
 # (a refusal, not a crash, is then the usual outcome on a machine already
-# short of memory).  compute_cumulants reads it once per run.  The same rule backs
+# short of memory).  The cap is 6 GB up to 24 GB of RAM and a quarter of RAM
+# above (16 GB on a 64 GB machine, 24 GB on 96 GB).  compute_cumulants reads
+# it once per run, and parallel workers share it.  The same rule backs
 # SPATIAL_MEM_BUDGET_GB.  An explicit value is used as given.
 MEM_BUDGET_CAP_GB = 6.0
+#: ... or this fraction of RAM when that is larger
+MEM_BUDGET_CAP_RAM_FRACTION = 0.25
 MEM_BUDGET_RAM_FRACTION = 0.6
 MEM_BUDGET_FLOOR_GB = 0.5
 #: ... and at least this fraction of RAM (capped at the cap): a large
 #: machine running a large process keeps a usable budget (64 GB with 40 GB
-#: held: 6 GB, not the 0.5 GB floor)
+#: held: 6.4 GB, not the 0.5 GB floor)
 MEM_BUDGET_FLOOR_RAM_FRACTION = 0.1
 
 
@@ -946,6 +953,7 @@ def default_mem_budget(ram=None, footprint=None):
     if not ram:
         return cap, (f'default {_fmt_gb(cap)} (the machine\'s RAM is '
                      'unknown)')
+    cap = max(cap, MEM_BUDGET_CAP_RAM_FRACTION * ram)
     footprint = process_footprint_bytes() if footprint is None else footprint
     fp = footprint or 0
     floor = min(cap, max(MEM_BUDGET_FLOOR_GB * 1e9,
@@ -979,8 +987,8 @@ def mem_budget(var, environ=None):
 
 def phase_j_mem_budget_bytes(environ=None):
     """The budget in bytes from ``PHASE_J_MEM_BUDGET_GB``; unset: the
-    default rule (``default_mem_budget``: at most 6 GB, less on a machine
-    with little RAM); ``None`` (no limit) for ``off``, ``none``, ``inf`` or
+    default rule (``default_mem_budget``: at most the larger of 6 GB and a
+    quarter of RAM, less on a machine with little RAM); ``None`` (no limit) for ``off``, ``none``, ``inf`` or
     ``unlimited``."""
     return mem_budget('PHASE_J_MEM_BUDGET_GB', environ)[0]
 

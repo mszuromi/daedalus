@@ -2123,8 +2123,9 @@ def compute_spatial_correlator_generic(
     # the q-path holds the form-factor Gauss–Hermite grid instead
     _use_x_path = ((all(rec[2] is None for rec in live_g) or d == 1)
                    and _osg.environ.get('SPATIAL_FORCE_NUMERICAL_FT', '') != '1')
-    # unset: the RAM-aware default of the Phase J guard (at most 6 GB, less
-    # on a small machine: final_integral.default_mem_budget); an explicit
+    # unset: the RAM-aware default of the Phase J guard (at most the larger
+    # of 6 GB and a quarter of RAM, less on a small machine:
+    # final_integral.default_mem_budget); an explicit
     # value is used as given (one parser: full_integrator._spatial_mem_budget)
     from daedalus.engine.integration.spatial.full_integrator import _spatial_mem_budget
     _b, _budget_rule = _spatial_mem_budget()

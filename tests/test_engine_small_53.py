@@ -11,7 +11,8 @@ Item 53: the tier-1 residue clip and the RAM-aware memory guards.
    covariance, ``C_xz(tau) = [S expm(A^T tau)]_xz``.
 
 2. ``PHASE_J_MEM_BUDGET_GB`` / ``SPATIAL_MEM_BUDGET_GB`` unset: the budget is
-   ``min(6 GB, 0.6 x RAM - this process)``, at least max(0.5 GB, 10 % of RAM)
+   ``min(cap, 0.6 x RAM - this process)``, at least max(0.5 GB, 10 % of RAM),
+   with ``cap = max(6 GB, RAM / 4)``
    (``final_integral.default_mem_budget``); explicit values as before.  The
    refusals say how the budget was set and, from the pre-pass, the RAM.
 
@@ -141,9 +142,11 @@ def machine(monkeypatch):
     (4, 2.0, 0.5),                  # ... and never below 0.5 GB
     (16, 1.5, 6.0),                 # 9.6 - 1.5 > 6: the cap
     (16, 5.0, 0.6 * 16 - 5.0),
-    (64, 1.5, 6.0),
-    (64, 30.0, 6.0),
-    (64, 40.0, 6.0),                # a big process on a big machine: 10 %
+    (24, 1.5, 6.0),                 # the cap: 6 GB up to 24 GB of RAM ...
+    (64, 1.5, 16.0),                # ... then a quarter of RAM
+    (96, 0.5, 24.0),                # (k=2, ell=4) records (13.4 GB) fit
+    (64, 30.0, 0.6 * 64 - 30.0),
+    (64, 40.0, 6.4),                # a big process on a big machine: 10 %
     (16, 12.0, 1.6),
 ])
 def test_default_budget_follows_the_machine(machine, ram_gb, fp_gb, want_gb):
@@ -151,7 +154,8 @@ def test_default_budget_follows_the_machine(machine, ram_gb, fp_gb, want_gb):
     assert FI.phase_j_mem_budget_bytes({}) == pytest.approx(want_gb * GB, rel=1e-12)
     b, rule = FI.mem_budget('SPATIAL_MEM_BUDGET_GB', {})
     assert b == pytest.approx(want_gb * GB, rel=1e-12)
-    assert rule.startswith('default min(6.00 GB, 0.6 x')
+    cap_gb = max(6.0, 0.25 * ram_gb)
+    assert rule.startswith(f'default min({cap_gb:.2f} GB, 0.6 x')
     assert f'{ram_gb * GB / 1e9:.2f} GB RAM' in rule
     assert rule.endswith(f'= {want_gb:.2f} GB')
     assert ('at least' in rule) == (0.6 * ram_gb - fp_gb < want_gb)
@@ -302,6 +306,7 @@ def test_spatial_guard_uses_the_default_rule(machine, monkeypatch):
     machine(8 * GB, 1.5 * GB)
     monkeypatch.setenv('PHASE_J_MEM_BUDGET_GB', 'off')     # the spatial guard
     monkeypatch.setattr(FI, 'MEM_BUDGET_CAP_GB', 1e-12)
+    monkeypatch.setattr(FI, 'MEM_BUDGET_CAP_RAM_FRACTION', 0.0)
     monkeypatch.setattr(FI, 'MEM_BUDGET_FLOOR_GB', 0.0)
     with pytest.raises(SpatialPropagatorError) as ei:
         _spatial_loop()
