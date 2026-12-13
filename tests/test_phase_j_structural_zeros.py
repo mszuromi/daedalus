@@ -671,7 +671,7 @@ def ld_model(private_cwd):
 
 
 def _run(model, *, k, points=None, tau=None, max_ell=1,
-         params=None, fields=None):
+         params=None, fields=None, **kw):
     from daedalus.api import compute_cumulants
     FI._reset_runtime_counters()
     res = compute_cumulants(
@@ -679,7 +679,7 @@ def _run(model, *, k, points=None, tau=None, max_ell=1,
         external_fields=fields or ([('n', 1), ('n', 2), ('n', 1)][:k]),
         parameters=params or _LD_ONE_WAY,
         tau_grid=np.array(tau if tau is not None else [0.0]),
-        use_cache=True, parallel=False, verbose=False)
+        use_cache=True, parallel=False, verbose=False, **kw)
     if points is None:
         vals = {ell: np.asarray(a, dtype=complex)
                 for ell, a in res['C_tau_by_ell'].items()}
@@ -732,10 +732,18 @@ def test_public_one_way_linear_delta_k2(ld_model):
 
 
 def test_public_one_way_linear_delta_k3(ld_model):
-    on, c_on = _run(ld_model, k=3, points=K3_POINTS, max_ell=0)
+    # every diagram typed: the subsets this rule skips are counted
+    on, c_on = _run(ld_model, k=3, points=K3_POINTS, max_ell=0,
+                    prune_zero_vertices=False)
     assert np.any(on[0] != 0)
     # 31 of the 33 k=3 tree subsets keep a pure-δ edge smooth
     assert c_on['forced_delta_pruned'] == 31
+    # the default run never types an edge on an entry that is exactly 0
+    # (no smooth part, no δ part): fewer subsets to skip, the same values
+    pruned, c_pr = _run(ld_model, k=3, points=K3_POINTS, max_ell=0)
+    assert c_pr['forced_delta_pruned'] < 31
+    assert all(np.asarray(pruned[e]).tobytes() == np.asarray(on[e]).tobytes()
+               for e in on)
 
 
 # Every coupling 0: two independent constant-rate spike trains.  The
