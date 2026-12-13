@@ -806,17 +806,157 @@ _DISCARD_POINTS_HINT = (
     'is the equal-time point).')
 
 
+def _deferred_record(td, mult, ell, time_dep_params, noise_structure):
+    """The ``result['diagrams']`` record and the ``kernel_groups`` entry of
+    a diagram left out of Phase J (exactly 0 at the parameter values): the
+    keys of the eager record, in its order, with ``classify``,
+    ``combined_prefactor`` and ``multiplicity`` computed by
+    ``classify_coefficient_factors`` on their first read (both dicts share
+    that one classification)."""
+    from daedalus.engine.integration.time_domain.final_integral import (
+        _LazyDict)
+    memo = []
+
+    def info():
+        if not memo:
+            memo.append(classify_coefficient_factors(
+                td, time_dep_params, noise_structure))
+        return memo[0]
+
+    def prefactor():
+        if len(memo) < 2:
+            info()
+            memo.append(SR(memo[0]['scalar_prefactor']))
+        return memo[1]
+
+    rec = _LazyDict(
+        [('typed_diagram', td), ('classify', None),
+         ('combined_prefactor', None), ('multiplicity', None),
+         ('dedup_class_size', mult), ('ell', ell)],
+        {'classify': info, 'combined_prefactor': prefactor,
+         'multiplicity': lambda: info()['Scal']})
+    group = _LazyDict([('diagrams', [td]), ('combined_prefactor', None)],
+                      {'combined_prefactor': prefactor})
+    return rec, group
+
+
+def _zero_contribution(n_ext):
+    """The contribution callable of a diagram left out of Phase J as exactly
+    0: the one the zero-prefactor exit of ``integrate_diagram`` returns
+    (``0.0 + 0.0j`` at every point, no subset)."""
+    def contribution(*ext_time_values):
+        if len(ext_time_values) != n_ext:
+            raise ValueError(
+                f"contribution() expects {n_ext} positional arguments (one "
+                f"per ext_time_var); got {len(ext_time_values)}.")
+        return 0.0 + 0.0j
+    contribution.phase_j_parts = {
+        'subsets': [], 'perms': [], 'compensation': 1,
+        'origin_leaf_idx': None, 'free_ext_idx': [], 'k': n_ext}
+    return contribution
+
+
+def _restore_zero_diagrams(td_result, positions, n_all, ell, n_ext):
+    """One ell's ``compute_correction_td`` result over the diagrams handed to
+    Phase J, renumbered and completed to all ``n_all`` records of that ell
+    (``positions``: the index of each diagram handed in among them): the
+    per-diagram indices (``groups[*]['kernel_id']``, the δ records'
+    ``diagram_index``, ``skipped_kernel_ids``) become positions in
+    ``result['diagrams']``'s order, and each diagram left out as exactly 0
+    gets the group the zero-prefactor exit gave it (a zero contribution, no
+    subset), in its place; ``eval_per_diagram_batch`` gives its column
+    (``0j``).  ``total_C`` is untouched: those diagrams added exact zeros."""
+    def at(i):
+        return positions[i] if isinstance(i, int) and 0 <= i < len(
+            positions) else i
+    kept = list(td_result.get('groups') or ())
+    for g in kept:
+        if isinstance(g, dict) and 'kernel_id' in g:
+            g['kernel_id'] = at(g['kernel_id'])
+    for key in ('delta_contributions', 'delta_contributions_multi'):
+        for dc in td_result.get(key) or ():
+            if isinstance(dc, dict) and 'diagram_index' in dc:
+                dc['diagram_index'] = at(dc['diagram_index'])
+    if td_result.get('skipped_kernel_ids') is not None:
+        td_result['skipped_kernel_ids'] = [
+            at(i) for i in td_result['skipped_kernel_ids']]
+    if len(kept) != len(positions):
+        return td_result            # not one group per diagram: leave it
+    zero_fn = _zero_contribution(n_ext)
+    handled = 'tree_evaluator' if ell == 0 else 'loop_evaluator'
+    full = []
+    # per full position: the kept group's index, or None (a zero diagram)
+    which = []
+    it = iter(range(len(kept)))
+    pos_set = set(positions)
+    for p in range(n_all):
+        if p in pos_set:
+            gi = next(it)
+            full.append(kept[gi])
+            which.append(gi)
+        else:
+            full.append({
+                'kernel_id': p, 'loop_number': ell, 'n_diagrams': 1,
+                'handled_by': handled, 'reason': '',
+                'representation': 'numerical', 'contribution': zero_fn,
+                'n_delta_contributions': 0, 'subset_evaluators': [],
+                'subset_m_values': []})
+            which.append(None)
+    td_result['groups'] = full
+    info = td_result.get('discard')
+    if isinstance(info, dict) and info.get('switched_at') is not None:
+        # evaluate-and-discard released every diagram of the pass (those
+        # built before a deferred switch at the switch): a zero diagram's
+        # values were 0 at the points and its callable was released too
+        from daedalus.engine.integration.time_domain.pipeline import (
+            _discarded_callable)
+        for p, (g, gi) in enumerate(zip(full, which)):
+            fn = g.get('contribution')
+            if gi is None or getattr(fn, 'discarded', False):
+                g['contribution'] = _discarded_callable(p)
+        n_zero = n_all - len(kept)
+        info['diagrams'] = info.get('diagrams', 0) + n_zero
+        info['refunded'] = info.get('refunded', 0) + n_zero
+        sa = info['switched_at']
+        if isinstance(sa, int) and 0 <= sa < len(positions):
+            info['switched_at'] = positions[sa]
+    inner = td_result.get('eval_per_diagram_batch')
+    if callable(inner):
+        # per group with a contribution, in order: a column of the inner
+        # result (True) or a zero diagram (False)
+        cols = [gi is not None for gi in which
+                if gi is None or kept[gi].get('contribution') is not None]
+        loop_nums = [g.get('loop_number', 0) for g in full
+                     if g.get('contribution') is not None]
+
+        def eval_per_diagram_batch(tau_points, *a, **kw):
+            rows, _nums = inner(tau_points, *a, **kw)
+            out_rows = []
+            for row in rows:
+                vals = iter(row)
+                out_rows.append([next(vals) if c else 0.0 + 0.0j
+                                 for c in cols])
+            return out_rows, list(loop_nums)
+        eval_per_diagram_batch.__doc__ = inner.__doc__
+        td_result['eval_per_diagram_batch'] = eval_per_diagram_batch
+    return td_result
+
+
 def _phase_j_memory_preflight(diagram_records, propagator_data, num_params,
                               prop, model, k, max_ell, verbose, preflight,
                               ss_route=None, n_tau=1, run_budget=None,
                               discard=False, discard_ok=False,
-                              discard_hint=None):
+                              discard_hint=None, positions=None):
     """The estimate of the modesum-plan memory of the whole Phase J
     run (``final_integral.estimate_modesum_plans`` over every diagram of
     every ell, times the pole-deformation node runs), recorded in the
     analyzer report (``diagnostics['phase_j_memory']`` and an assertion in
     the ledger) and returned for ``result['phase_j_memory']``.  The estimate
-    is an upper bound (δ-subsets that build no plan are counted).  More
+    is an upper bound (δ-subsets that build no plan are counted).  The
+    diagrams left out of Phase J as exactly 0 are not in
+    ``diagram_records``; ``positions[ell]`` (when given) maps an index
+    among the records of one ell here to its index in ``result['diagrams']``
+    (for ``worst_index_in_ell``).  More
     than ``PHASE_J_PREPASS_REFUSE_FACTOR`` times over the budget
     ``PHASE_J_MEM_BUDGET_GB`` it raises ``PhaseJResourceError`` before any
     plan is built, under every policy; between 1x and that factor the
@@ -883,6 +1023,10 @@ def _phase_j_memory_preflight(diagram_records, propagator_data, num_params,
                    sum(1 for r in diagram_records[:w['index']]
                        if r['ell'] == worst_rec['ell'])
                    if worst_rec else None))
+    if positions is not None and est.get('worst_index_in_ell') is not None:
+        _pos = positions.get(est['worst_ell']) or ()
+        if est['worst_index_in_ell'] < len(_pos):
+            est['worst_index_in_ell'] = _pos[est['worst_index_in_ell']]
     factor = _fi.PHASE_J_PREPASS_REFUSE_FACTOR
     # one diagram at a time, plus the diagrams that keep their charge for
     # their shot-noise δ records, plus one segment working set
@@ -2045,9 +2189,19 @@ def compute_cumulants(
         'diagrams'        : list of dicts {'typed_diagram', 'classify',
                              'combined_prefactor', 'multiplicity' (M(F),
                              prod n_leg!/|Aut_ext|), 'dedup_class_size',
-                             'ell'}
+                             'ell'}.  A diagram that is exactly 0 at the
+                             parameter values (a vertex coefficient such as
+                             ``2*g*ystar`` with ``ystar = 0``) is not
+                             classified nor integrated: its record is here,
+                             in its place, with 'classify',
+                             'combined_prefactor' and 'multiplicity'
+                             computed on first read
+                             (``result['phase_j_engine']['zero_diagrams_dropped']``
+                             counts them per ell)
         'kernel_groups'   : list of dicts as fed to compute_correction_td
-        'phase_j_by_ell'  : {ell: td_result dict}
+        'phase_j_by_ell'  : {ell: td_result dict}; its 'groups' has one
+                             entry per record of that ell, a zero diagram's
+                             with a zero contribution
         'spectra'         : (only with ``spectra=``) the dict of
                              :func:`daedalus.api.spectra.spectra`: ``omega``, ``S``,
                              ``S_by_ell``, ``S0``, ``T``, ``integral``,
@@ -3040,11 +3194,39 @@ def _run_phase_j(state):
 
     diagram_records = []
     kernel_groups = []
+    # The diagrams whose prefactor is exactly 0 at the run's parameter values
+    # (a vertex coefficient proportional to a saddle value that is 0, e.g.
+    # ``2*g*ystar`` at ``ystar = 0``) are dropped here, before the
+    # classification (an automorphism group per diagram) and the Phase J
+    # memory pre-pass: Phase J would return each of them through its
+    # zero-prefactor exit, so no value changes.  They stay in
+    # ``result['diagrams']`` (and ``kernel_groups``), in their place, with
+    # the classification computed when a key that needs it is first read,
+    # so every reader of the records (the symbolic route, the reports, the
+    # figures) sees the same list.  ``phase_j_records`` holds the ones that
+    # go to Phase J; ``phase_j_positions[ell]`` their index among the
+    # records of that ell.
+    from daedalus.engine.integration.time_domain import final_integral as _fi_z
+    _drop_zero = (_fi_z.saddle_zero_filter(
+        prop, num_params, external_fields, time_dep_params)
+        if hasattr(_fi_z, 'saddle_zero_filter') else None)
+    phase_j_records = []
+    phase_j_positions = {}
+    zero_dropped_by_ell = {}
     # Walk by ell so each record carries the ell tag — needed for the
     # per-loop-order Phase J decomposition in step [7].
     for ell in sorted(unique_by_ell.keys()):
         mults = multiplicity_by_ell.get(ell, [1] * len(unique_by_ell[ell]))
-        for td, mult in zip(unique_by_ell[ell], mults):
+        positions = phase_j_positions.setdefault(ell, [])
+        n_zero = 0
+        for pos, (td, mult) in enumerate(zip(unique_by_ell[ell], mults)):
+            if _drop_zero is not None and _drop_zero(td):
+                n_zero += 1
+                rec, group = _deferred_record(td, mult, ell, time_dep_params,
+                                              noise_structure)
+                kernel_groups.append(group)
+                diagram_records.append(rec)
+                continue
             info = classify_coefficient_factors(
                 td, time_dep_params, noise_structure
             )
@@ -3077,6 +3259,22 @@ def _run_phase_j(state):
                 'dedup_class_size':   mult,
                 'ell':                ell,
             })
+            phase_j_records.append(diagram_records[-1])
+            positions.append(pos)
+        if n_zero and not positions:
+            # every diagram of this ell is 0: its first one still goes to
+            # Phase J (classified on this read; the zero exit takes it), so
+            # the ell's Phase J result is the one of a run without the drop
+            # (under evaluate-and-discard, the same refusal off the points)
+            phase_j_records.append(diagram_records[-n_zero])
+            positions.append(0)
+            n_zero -= 1
+        zero_dropped_by_ell[ell] = n_zero
+    if verbose and any(zero_dropped_by_ell.values()):
+        print(f'  {sum(zero_dropped_by_ell.values())} of '
+              f'{len(diagram_records)} diagrams are exactly 0 at the '
+              f'parameter values (saddle included): left out of Phase J '
+              f'(per ell: {zero_dropped_by_ell})')
     _phase_time('classify', _t_phase)
 
     # ── 7. Phase J time-domain integration (per ell) ──────────────
@@ -3132,12 +3330,15 @@ def _run_phase_j(state):
                          f'{_discard_why}; use discard=False (or '
                          f"'auto', which then stays off)")
     mem_estimate = _phase_j_memory_preflight(
-        diagram_records, propagator_data, num_params, prop, model, k,
+        phase_j_records, propagator_data, num_params, prop, model, k,
         max_ell, verbose, state.preflight, ss_route=ss_route,
         n_tau=(len(tau_grid) if k <= 2 else 1) if switch_on is None
         else len(switch_on['times']), run_budget=_run_budget,
         discard=discard, discard_ok=_discard_why is None,
-        discard_hint=(_DISCARD_POINTS_HINT if _no_points else None))
+        discard_hint=(_DISCARD_POINTS_HINT if _no_points else None),
+        positions=phase_j_positions)
+    if mem_estimate is not None and any(zero_dropped_by_ell.values()):
+        mem_estimate['n_zero_dropped'] = sum(zero_dropped_by_ell.values())
     _discard_on = (bool(mem_estimate.get('discard')) if mem_estimate
                    else (discard is True))
     # 'auto' with the estimate under the budget: switch on mid-run when
@@ -3203,7 +3404,7 @@ def _run_phase_j(state):
         total_C_by_ell  = {}
         C_tau_by_ell    = {}
         for ell in sorted(unique_by_ell.keys()):
-            records_ell = [r for r in diagram_records if r['ell'] == ell]
+            records_ell = [r for r in phase_j_records if r['ell'] == ell]
             if not records_ell:
                 # No diagrams at this ell (e.g. tree-level for some
                 # subset configs).  Contribute zero.
@@ -3248,6 +3449,13 @@ def _run_phase_j(state):
                     num_params       = num_params,
                     origin_leaf_idx  = origin_leaf_idx,
                 )
+            if zero_dropped_by_ell.get(ell):
+                # indices into the records of this ell, and the zero
+                # diagrams' groups in their places
+                _restore_zero_diagrams(
+                    td_result_ell, phase_j_positions[ell],
+                    len(phase_j_positions[ell]) + zero_dropped_by_ell[ell],
+                    ell, len(external_fields))
             if switch_on is not None:
                 total_C_by_ell[ell] = _phase_j_scoped(_switch_on_callable(
                     td_result_ell['total_C'], switch_on['t_min']))
@@ -3278,6 +3486,9 @@ def _run_phase_j(state):
         None if prop.get('pole_deformation') is None
         else 'bypassed' if ss_route['bypass_deformation'] else 'used'))
     engine_report['realization_check'] = _realization_check(prop, num_params)
+    # per ell: the diagrams left out of Phase J as exactly 0 at the
+    # parameter values (still in result['diagrams'])
+    engine_report['zero_diagrams_dropped'] = dict(zero_dropped_by_ell)
     # the running guard: every plan of this run counts against one budget
     from daedalus.engine.integration.time_domain import final_integral as _fi_mem
     import contextlib as _ctx
@@ -3327,7 +3538,7 @@ def _run_phase_j(state):
                     mem_estimate['discard_dropped'] = 'pole_deformation'
             phase_j_by_ell, total_C_by_ell, C_tau_by_ell = _phase_j_deformed(
                 _phase_j_pass, propagator_data, prop['pole_deformation'],
-                diagram_records, num_params, tau_points, pole_cluster_report)
+                phase_j_records, num_params, tau_points, pole_cluster_report)
     if mem_estimate is not None and _mem_scope is not None:
         mem_estimate['built_tuples'] = _mem_scope.tuples
         mem_estimate['built_bytes'] = _mem_scope.used
