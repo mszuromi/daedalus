@@ -265,7 +265,9 @@ def test_discard_per_diagram_identical_at_scale():
     matter)."""
     model = _two_field()
     kw = dict(k=3, max_ell=1, external_fields=[('x', 1), ('y', 1), ('x', 1)],
-              parallel=False, verbose=False, use_cache=False)
+              parallel=False, verbose=False, use_cache=False,
+              # every diagram typed: thousands of them, the zero ones too
+              prune_zero_vertices=False)
     pt = (0.0, 0.0, 0.0)
     a = compute_cumulants(model, tau_grid=np.array([0.0]), **kw)
     b = compute_cumulants(model, points=[pt], discard=True, **kw)
