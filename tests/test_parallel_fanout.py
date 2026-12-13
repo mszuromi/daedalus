@@ -36,8 +36,9 @@ def td():
     route (the default engine).
 
     The saddle is 0 here, so most two-loop diagrams are exactly 0 and a
-    normal run drops them before Phase J (``saddle_zero_filter``), leaving
-    too few for the spawn path.  The fixture turns that drop off: every
+    normal run never builds them (``prune_zero_vertices``) or drops them
+    before Phase J (``saddle_zero_filter``), leaving too few for the spawn
+    path.  The fixture turns both off: every
     diagram then reaches Phase J and the batch has enough of them."""
     model, _ = dd.load_model('ou_quartic')
     saved = FI.saddle_zero_filter
@@ -47,7 +48,8 @@ def td():
                                 external_fields=[('dx', 1), ('dx', 1)],
                                 parameters={'mu': 1.0, 'eps': 0.02, 'D': 1.0},
                                 tau_grid=[0.0, 0.5], parallel=False,
-                                use_cache=False, verbose=False)
+                                use_cache=False, verbose=False,
+                                prune_zero_vertices=False)
     finally:
         FI.saddle_zero_filter = saved
     tds = [t for _, t in sorted(res['phase_j_by_ell'].items()) if t]

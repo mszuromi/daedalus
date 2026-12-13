@@ -1914,6 +1914,7 @@ def compute_cumulants(
     discard=False,                   # evaluate each diagram on the grid, then release it (True / 'auto')
     points=None,                     # k>=3 temporal: the (n, k) external-time tuples the result is read at
     spectra=None,                    # k=2: exact S(omega), S(0), int_0^T C, tau_c (daedalus.api.spectra)
+    prune_zero_vertices: bool = True,  # never build the diagrams with a vertex type that is 0 at the values
 ) -> dict[str, Any]:
     """
     Compute the k-point cumulant slice for ``model`` at the given
@@ -2076,6 +2077,27 @@ def compute_cumulants(
         ...}`` with a :class:`daedalus.api.spectra.SpectraWarning`; a ``C`` that does
         not decay has NaN for ``S`` and the integrals to infinity (reason in
         ``notes``).  Conventions: ``daedalus.api.spectra``.
+    prune_zero_vertices : bool, default True
+        Temporal numeric runs: the vertex and source types whose coefficient
+        is exactly 0 at the parameter values (``2*g*ystar`` at a saddle
+        ``ystar = 0``, or a parameter set to 0) are left out before the
+        diagrams are typed, so the diagrams that use them, each exactly 0,
+        are never built: ``result['diagrams']``, ``kernel_groups``,
+        ``phase_j_by_ell[ell]['groups']`` and every per-diagram index
+        (``kernel_id``, the δ records' ``diagram_index``,
+        ``skipped_kernel_ids``, the columns of ``eval_per_diagram_batch``)
+        cover only the other diagrams, and an ell whose every diagram is 0
+        has none (``phase_j_by_ell[ell]`` is ``None``, its value the exact
+        0 at every point).  The values are those of the full set, bit for
+        bit.  The types left out are in ``result['zero_vertex_types']``.  A
+        type is left out only by the exact structural rule of
+        ``final_integral.saddle_zero_filter`` and only when no type of the
+        model is a conductance vertex, a noise source with cumulants, time
+        dependent or without a value (``final_integral.zero_vertex_types``).
+        ``False`` types every diagram: the records then hold the zero ones
+        too (classified on first read, a zero contribution in Phase J), as
+        a route that reads every prefactor with the saddle as a symbol
+        needs (``symbolic_cumulant`` passes it).  Spatial runs never prune.
     verbose : bool
         Print progress messages.
     policy : daedalus.api.analyze.Policy, dict or None
@@ -2189,19 +2211,26 @@ def compute_cumulants(
         'diagrams'        : list of dicts {'typed_diagram', 'classify',
                              'combined_prefactor', 'multiplicity' (M(F),
                              prod n_leg!/|Aut_ext|), 'dedup_class_size',
-                             'ell'}.  A diagram that is exactly 0 at the
-                             parameter values (a vertex coefficient such as
-                             ``2*g*ystar`` with ``ystar = 0``) is not
-                             classified nor integrated: its record is here,
-                             in its place, with 'classify',
+                             'ell'}.  With ``prune_zero_vertices`` (the
+                             default) the diagrams with a vertex type in
+                             ``zero_vertex_types`` are not here (never
+                             built).  Any other diagram that is exactly 0
+                             at the parameter values (a vertex coefficient
+                             such as ``2*g*ystar`` with ``ystar = 0``) is
+                             not classified nor integrated: its record is
+                             here, in its place, with 'classify',
                              'combined_prefactor' and 'multiplicity'
                              computed on first read
                              (``result['phase_j_engine']['zero_diagrams_dropped']``
                              counts them per ell)
+        'zero_vertex_types': the vertex / source types left out before the
+                             typing (``prune_zero_vertices``; ``[]`` when
+                             nothing was, or with ``prune_zero_vertices=False``)
         'kernel_groups'   : list of dicts as fed to compute_correction_td
-        'phase_j_by_ell'  : {ell: td_result dict}; its 'groups' has one
-                             entry per record of that ell, a zero diagram's
-                             with a zero contribution
+        'phase_j_by_ell'  : {ell: td_result dict, or None for an ell with no
+                             diagram}; its 'groups' has one entry per record
+                             of that ell, a zero diagram's with a zero
+                             contribution
         'spectra'         : (only with ``spectra=``) the dict of
                              :func:`daedalus.api.spectra.spectra`: ``omega``, ``S``,
                              ``S_by_ell``, ``S0``, ``T``, ``integral``,
@@ -2743,6 +2772,7 @@ def compute_cumulants(
         spatial_parallel=spatial_parallel, spatial_n_q=spatial_n_q,
         n_workers=n_workers,
         discard=discard,
+        prune_zero_vertices=bool(prune_zero_vertices),
         points=(points if points is not None or k < 3 or discard is False
                 or tau_grid is None or np.asarray(tau_grid).size != 1
                 or float(np.asarray(tau_grid).ravel()[0]) != 0.0
@@ -3152,6 +3182,28 @@ def _run_phase_j(state):
                 f'{sorted(phys_idx.keys())}'
             )
 
+    # The vertex / source types that are structurally 0 at the run's values
+    # (``prune_zero_vertices``): typing without them builds exactly the
+    # diagrams that use none of them, in the order and with the classes of
+    # the full enumeration, so the diagrams the saddle-zero filter below
+    # would drop are never built (their own typed-diagram cache file).
+    time_dep_params = model.get('time_dependent_parameters', []) or []
+    zero_types = []
+    if getattr(state, 'prune_zero_vertices', True):
+        from daedalus.engine.integration.time_domain import (
+            final_integral as _fi_zt)
+        from daedalus.engine.enumeration.loop_diagram_enumeration import (
+            v_max_orientable_bound)
+        zero_types = _fi_zt.zero_vertex_types(
+            vtypes, stypes, prop, num_params, external_fields,
+            time_dep_params,
+            # vertices of one diagram, leaves included (an upper bound)
+            max_vertices=v_max_orientable_bound(k, max_ell) + 2)
+        if verbose and zero_types:
+            print(f'      {len(zero_types)} of {len(vtypes) + len(stypes)} '
+                  f'vertex/source types are exactly 0 at the parameter '
+                  f'values: the diagrams that use them are not built')
+
     unique_by_ell, multiplicity_by_ell, all_unique = enumerate_unique_diagrams(
         ft, model,
         k               = k,
@@ -3169,6 +3221,7 @@ def _run_phase_j(state):
         parallel        = parallel,
         n_workers       = n_workers,
         verbose         = verbose,
+        exclude_types   = zero_types,
     )
     _phase_time('diagrams', _t_phase)
 
@@ -3176,7 +3229,6 @@ def _run_phase_j(state):
     if verbose:
         print('[6/7] Classify coefficient factors per diagram...')
     _t_phase = time.perf_counter()
-    time_dep_params = model.get('time_dependent_parameters', []) or []
     noise_structure = model.get(
         'noise_structure', {'temporal_type': 'white', 'amplitude_params': []}
     )
@@ -3489,6 +3541,9 @@ def _run_phase_j(state):
     # per ell: the diagrams left out of Phase J as exactly 0 at the
     # parameter values (still in result['diagrams'])
     engine_report['zero_diagrams_dropped'] = dict(zero_dropped_by_ell)
+    # the vertex / source types left out before the typing (their diagrams
+    # were never built, so their number per ell is not known)
+    engine_report['zero_vertex_types'] = [str(t) for t in zero_types]
     # the running guard: every plan of this run counts against one budget
     from daedalus.engine.integration.time_domain import final_integral as _fi_mem
     import contextlib as _ctx
@@ -3577,9 +3632,13 @@ def _run_phase_j(state):
     # k >= 3 evaluate-and-discard: the values at the fixed points (an ell
     # evaluated before a mid-run switch is evaluated there now)
     C_points = C_points_by_ell = None
-    if kpoints is not None and any(
+    if kpoints is not None and (any(
             isinstance(r, dict) and r.get('discard')
-            for r in phase_j_by_ell.values()):
+            for r in phase_j_by_ell.values()) or (
+            # evaluate-and-discard on, and no diagram was built (every one
+            # used a vertex type that is 0 here): the values are the 0s
+            _discard_on and zero_types
+            and all(r is None for r in phase_j_by_ell.values()))):
         with _phase_j_warning_scope():
             C_points_by_ell = {
                 ell: np.array([complex(fn(*p)) for p in kpoints],
@@ -3709,6 +3768,7 @@ def _run_phase_j(state):
         'num_params':      num_params,
         'propagator':      prop,
         'diagrams':        diagram_records,
+        'zero_vertex_types': list(zero_types),
         'kernel_groups':   kernel_groups,
         'phase_j_by_ell':  phase_j_by_ell,
         'phase_walls':     phase_walls,  # dict[label → seconds], None if not verbose

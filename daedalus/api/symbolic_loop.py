@@ -158,7 +158,11 @@ axis); ``degenerate_reference``; ``saddle_mismatch`` / ``saddle_unsolved``;
 ``failed_diagram``; ``truncated_reference`` (a ``result=`` whose
 realization is balanced-truncated, ``daedalus.api._realization``: it is within the
 truncation tolerance of the exact pipeline, not within ``CHECK_RTOL``; the
-reference computed here runs with exact realizations).  Bad arguments (unknown saddle mode or names, a
+reference computed here runs with exact realizations); ``pruned_reference`` (a
+``result=`` computed without the diagrams of its zero vertex types,
+``compute_cumulants(prune_zero_vertices=True)``, when a name whose value is
+0 there stays symbolic, e.g. ``saddle='symbol'`` at a saddle 0: pass one
+computed with ``prune_zero_vertices=False``).  Bad arguments (unknown saddle mode or names, a
 ``result=`` for another request, loop orders not computed, a growing kernel,
 unknown or numeric names in ``evaluate``) raise ``ValueError``; a failed
 reference comparison raises ``AssertionError``.
@@ -1376,7 +1380,11 @@ class _Setup:
                 result = compute_cumulants(
                     model, k=k, max_ell=max_ell, external_fields=external_fields,
                     parameters=parameters, tau_grid=[0.0], parallel=False,
-                    verbose=verbose, use_cache=False)
+                    verbose=verbose, use_cache=False,
+                    # every diagram: one that is 0 at the reference values
+                    # (a factor of the saddle) is not 0 as a function of
+                    # the symbols
+                    prune_zero_vertices=False)
         else:
             _check_result_args(result, external_fields, parameters, max_ell)
             _refuse_truncated_reference(result)
@@ -1521,6 +1529,8 @@ class _Setup:
         elif sad and saddle == 'symbol':
             notes.append(f'saddle {sad} kept symbolic: rational in parameters '
                          f'and saddle, valid on the mean-field manifold')
+        _refuse_pruned_reference(result, num_params,
+                                 set(vars_) | set(saddle_map or ()))
         self.reference, self.subs, self.notes = reference, subs, notes
         self.sad, self.sym, self.kvals = sad, sym, kvals
         self.names_all = names_all
@@ -1804,6 +1814,30 @@ def _refuse_truncated_reference(result):
             f'{tr["tol"]:g}); call without result= (the reference then runs '
             'with exact realizations) or compute it with '
             'DAEDALUS_REALIZATION_TRUNCATION=0')
+
+
+def _refuse_pruned_reference(result, num_params, not_numeric):
+    """Refuse (``pruned_reference``) a supplied reference computed without
+    the diagrams whose vertex types are 0 at its values
+    (``compute_cumulants(prune_zero_vertices=True)``, the default: a
+    nonempty ``result['zero_vertex_types']``) when one of the names whose
+    value is exactly 0 is not replaced by 0 here (``not_numeric``: the
+    symbols of the field and the saddles given in closed form): those
+    diagrams are then not 0 as functions of the symbols.  With every such
+    name at 0 they are 0 here as well, and the reference serves."""
+    zero = result.get('zero_vertex_types') if isinstance(result, dict) else None
+    if not zero:
+        return
+    kept = sorted(str(n) for n, v in num_params.items()
+                  if str(n) in not_numeric and complex(v) == 0)
+    if kept:
+        raise SymbolicLoopRefused(
+            'pruned_reference', f'the supplied result= was computed without '
+            f'the diagrams of {len(zero)} vertex/source type(s) that are 0 '
+            f'at its values ({", ".join(str(t) for t in zero)}), but {kept} '
+            f'(0 there) stay symbolic here, so those diagrams are not 0: '
+            f'recompute it with compute_cumulants(..., '
+            f'prune_zero_vertices=False), or leave result= out')
 
 
 def _check_result_args(result, external_fields, parameters, max_ell):

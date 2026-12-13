@@ -314,8 +314,11 @@ def _draw_cover_page(pdf, model, k, max_ell, fundamental,
         ax_slice.axhline(0, color='gray', linewidth=0.5)
         ax_slice.set_xlabel(r'$\tau$')
         ax_slice.set_ylabel(rf'$C^{{({k})}}(\tau)$')
+        _nz = len(result.get('zero_vertex_types') or ())
         ax_slice.set_title(
-            f'Total cumulant slice  ({len(result["diagrams"])} diagrams)',
+            f'Total cumulant slice  ({len(result["diagrams"])} diagrams'
+            + (f'; those with one of the {_nz} vertex types that are 0 at '
+               f'these values not built' if _nz else '') + ')',
             fontsize=11,
         )
         ax_slice.legend(loc='best', fontsize=9)
