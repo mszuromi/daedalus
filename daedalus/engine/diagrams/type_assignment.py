@@ -177,17 +177,24 @@ def _types_by_bidegree(vertex_types, source_types):
     return src, vts
 
 
-def _zero_mask(G_ft):
+def _zero_mask(G_ft, zero_entries=()):
     """``{(i, j): entry is literally SR(0)}`` for the propagator matrix, a
     purely structural test (see the note in ``enumerate_typed_diagrams``).
     Depends only on ``G_ft``, so ``enumerate_all`` computes it once per
     call; computing it per prediagram cost one ``str()`` of every
     symbolic entry per prediagram (14 928 x 9 conversions at k=2, ell=3
-    for a three-field model)."""
-    if G_ft is None:
+    for a three-field model).  ``zero_entries``: further ``(phys, resp)``
+    entries to treat as zero (entries that are exactly 0 at the run's
+    values, ``final_integral.zero_propagator_entries``): no edge is typed
+    with them."""
+    if G_ft is None and not zero_entries:
         return None
-    return {(i, j): (str(G_ft[i, j]) == '0')
-            for i in range(G_ft.nrows()) for j in range(G_ft.ncols())}
+    mask = ({} if G_ft is None else
+            {(i, j): (str(G_ft[i, j]) == '0')
+             for i in range(G_ft.nrows()) for j in range(G_ft.ncols())})
+    for key in zero_entries or ():
+        mask[tuple(key)] = True
+    return mask
 
 
 def enumerate_typed_diagrams(prediagram, external_fields, vertex_types,
@@ -738,7 +745,8 @@ def _worker_enumerate_one_prediagram(pd_idx):
 
 def enumerate_all(prediagrams, external_fields, vertex_types, source_types,
                   G_ft, resp_index, phys_index,
-                  parallel=False, n_workers=None, start_method='fork'):
+                  parallel=False, n_workers=None, start_method='fork',
+                  zero_entries=()):
     """
     Enumerate typed diagrams across all prediagrams.
 
@@ -767,6 +775,11 @@ def enumerate_all(prediagrams, external_fields, vertex_types, source_types,
         across workers, which is not guaranteed to work cleanly.  On
         macOS the call runs serially (one warning per process);
         ``DAEDALUS_PARALLEL=0`` makes it serial everywhere.
+    zero_entries : iterable of (phys, resp), default ()
+        Propagator entries no edge may be typed with, on top of the
+        literal zeros of ``G_ft`` (:func:`_zero_mask`).  The diagrams
+        returned are the others' minus those with such an edge, in the same
+        order (each check prunes a branch of the same backtracking).
 
     Returns
     -------
@@ -797,13 +810,14 @@ def enumerate_all(prediagrams, external_fields, vertex_types, source_types,
     if parallel and len(prediagrams) > 1:
         out = _enumerate_all_forked(prediagrams, external_fields, vertex_types,
                                     source_types, G_ft, resp_index,
-                                    phys_index, n_workers, start_method)
+                                    phys_index, n_workers, start_method,
+                                    zero_entries=zero_entries)
         if out is not None:
             return out
     # Serial path (also when the workers would not fit the memory
     # budget, or one outgrew its share).  Keeps 'prediagrams' order.
     results = []
-    mask = _zero_mask(G_ft)
+    mask = _zero_mask(G_ft, zero_entries)
     from daedalus.engine.integration.time_domain.final_integral import (
         growth_guard)
     for i_pd, pd in enumerate(prediagrams):
@@ -820,7 +834,7 @@ def enumerate_all(prediagrams, external_fields, vertex_types, source_types,
 
 def _enumerate_all_forked(prediagrams, external_fields, vertex_types,
                           source_types, G_ft, resp_index, phys_index,
-                          n_workers, start_method):
+                          n_workers, start_method, zero_entries=()):
     """The fork-pool path of :func:`enumerate_all` (Linux): ``None`` when the
     workers would not fit the run's memory budget, or when one outgrew its
     share (``daedalus.engine.worker_budget``) -- the caller then works serially."""
@@ -845,7 +859,7 @@ def _enumerate_all_forked(prediagrams, external_fields, vertex_types,
     _ENUM_WORKER_STATE['G_ft'] = G_ft
     _ENUM_WORKER_STATE['resp_index'] = resp_index
     _ENUM_WORKER_STATE['phys_index'] = phys_index
-    _ENUM_WORKER_STATE['g_zero_mask'] = _zero_mask(G_ft)
+    _ENUM_WORKER_STATE['g_zero_mask'] = _zero_mask(G_ft, zero_entries)
 
     ctx = mp.get_context(start_method)
     with ctx.Pool(processes=n_w_cap) as pool:

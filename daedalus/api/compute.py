@@ -2094,6 +2094,12 @@ def compute_cumulants(
         ``final_integral.saddle_zero_filter`` and only when no type of the
         model is a conductance vertex, a noise source with cumulants, time
         dependent or without a value (``final_integral.zero_vertex_types``).
+        The same way, no edge is typed with a propagator entry that is
+        exactly 0 at the values (every residue an exact zero, no ω in its
+        entry, a δ coefficient exactly 0: a diagram with such an edge has
+        no δ subset, ``final_integral.zero_propagator_entries``), e.g. an
+        off-diagonal entry proportional to a product of saddles that are 0;
+        they are in ``result['zero_propagator_entries']``.
         ``False`` types every diagram: the records then hold the zero ones
         too (classified on first read, a zero contribution in Phase J), as
         a route that reads every prefactor with the saddle as a symbol
@@ -2226,6 +2232,9 @@ def compute_cumulants(
         'zero_vertex_types': the vertex / source types left out before the
                              typing (``prune_zero_vertices``; ``[]`` when
                              nothing was, or with ``prune_zero_vertices=False``)
+        'zero_propagator_entries': the propagator entries ``(phys, resp)`` no
+                             edge was typed with (exactly 0 here; ``[]`` as
+                             above)
         'kernel_groups'   : list of dicts as fed to compute_correction_td
         'phase_j_by_ell'  : {ell: td_result dict, or None for an ell with no
                              diagram}; its 'groups' has one entry per record
@@ -3203,6 +3212,17 @@ def _run_phase_j(state):
             print(f'      {len(zero_types)} of {len(vtypes) + len(stypes)} '
                   f'vertex/source types are exactly 0 at the parameter '
                   f'values: the diagrams that use them are not built')
+        # the propagator entries that are exactly 0 here (residues and δ
+        # part): integrate_diagram builds no subset for a diagram with such
+        # an edge, so the typing leaves those diagrams out too
+        zero_entries, zero_entries_band = _fi_zt.zero_propagator_entries(
+            prop, num_params, external_fields, vtypes, stypes,
+            time_dep_params)
+        if verbose and zero_entries:
+            print(f'      {len(zero_entries)} propagator entries are exactly '
+                  f'0 at the parameter values: no edge is typed with them')
+    else:
+        zero_entries = zero_entries_band = ()
 
     unique_by_ell, multiplicity_by_ell, all_unique = enumerate_unique_diagrams(
         ft, model,
@@ -3222,6 +3242,7 @@ def _run_phase_j(state):
         n_workers       = n_workers,
         verbose         = verbose,
         exclude_types   = zero_types,
+        exclude_entries = zero_entries,
     )
     _phase_time('diagrams', _t_phase)
 
@@ -3544,6 +3565,12 @@ def _run_phase_j(state):
     # the vertex / source types left out before the typing (their diagrams
     # were never built, so their number per ell is not known)
     engine_report['zero_vertex_types'] = [str(t) for t in zero_types]
+    # the propagator entries (physical row, response column) left out of the
+    # typing as exactly 0, and those integrate_diagram skips only through
+    # its δ threshold (kept in the typing)
+    engine_report['zero_propagator_entries'] = list(zero_entries)
+    engine_report['zero_propagator_entries_threshold_only'] = list(
+        zero_entries_band)
     # the running guard: every plan of this run counts against one budget
     from daedalus.engine.integration.time_domain import final_integral as _fi_mem
     import contextlib as _ctx
@@ -3637,7 +3664,7 @@ def _run_phase_j(state):
             for r in phase_j_by_ell.values()) or (
             # evaluate-and-discard on, and no diagram was built (every one
             # used a vertex type that is 0 here): the values are the 0s
-            _discard_on and zero_types
+            _discard_on and (zero_types or zero_entries)
             and all(r is None for r in phase_j_by_ell.values()))):
         with _phase_j_warning_scope():
             C_points_by_ell = {
@@ -3769,6 +3796,7 @@ def _run_phase_j(state):
         'propagator':      prop,
         'diagrams':        diagram_records,
         'zero_vertex_types': list(zero_types),
+        'zero_propagator_entries': list(zero_entries),
         'kernel_groups':   kernel_groups,
         'phase_j_by_ell':  phase_j_by_ell,
         'phase_walls':     phase_walls,  # dict[label → seconds], None if not verbose

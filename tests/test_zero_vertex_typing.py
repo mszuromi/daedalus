@@ -105,6 +105,21 @@ def _multiplicative():
             .build())
 
 
+def _cross_quartic_driven_both(h):
+    """The cross quartic driven on both fields: a saddle with x*, y* of the
+    order of ``h`` (not 0)."""
+    return (SDE(f'zx cross quartic both driven {h:g}')
+            .parameter('a', default=1.0, domain='positive')
+            .parameter('b', default=1.01, domain='positive')
+            .parameter('g', default=0.1)
+            .parameter('h', default=h)
+            .field('x').field('y')
+            .drift('x', '-a*x - g*x*y^2 + h')
+            .drift('y', '-b*y - g*x^2*y + h')
+            .noise('xi', Gaussian(var='2'), into={'x': 1})
+            .noise('eta', Gaussian(var='2'), into={'y': 1}).build())
+
+
 def _cross_noise():
     """The cross quartic with a multiplicative noise ``W`` (variance
     ``s x^2``) into both fields: at x* = 0 its vertices and its noise source
@@ -140,21 +155,34 @@ def _bits(a):
     return np.asarray(a, dtype=complex).tobytes()
 
 
-def _uses_zero(rec, sigs):
+def _uses_zero_type(rec, sigs):
     return any(FI.type_signature(t) in sigs
                for t in rec['typed_diagram'].vertex_assignments.values())
 
 
+def _uses_zero_entry(rec, entries):
+    # propagator_indices: edge -> (resp, phys); entries are (phys, resp)
+    return any((pi, ri) in entries for ri, pi in
+               rec['typed_diagram'].propagator_indices.values())
+
+
+def _left_out(on):
+    sigs = {FI.type_signature(t) for t in on['zero_vertex_types']}
+    entries = {tuple(e) for e in on.get('zero_propagator_entries') or ()}
+    return lambda r: _uses_zero_type(r, sigs) or _uses_zero_entry(r, entries)
+
+
 def _positions(on, off):
     """Per ell: the index, among the full run's records of that ell, of each
-    record of the pruned run (the full records that use no zero type)."""
-    sigs = {FI.type_signature(t) for t in on['zero_vertex_types']}
+    record of the pruned run (the full records that use no zero type and no
+    zero propagator entry)."""
+    out = _left_out(on)
     pos, n_zero = {}, {}
     for ell in sorted({r['ell'] for r in off['diagrams']}):
         recs = [r for r in off['diagrams'] if r['ell'] == ell]
-        pos[ell] = [i for i, r in enumerate(recs) if not _uses_zero(r, sigs)]
+        pos[ell] = [i for i, r in enumerate(recs) if not out(r)]
         n_zero[ell] = len(recs) - len(pos[ell])
-    return pos, n_zero, sigs
+    return pos, n_zero, out
 
 
 def _cols(pj):
@@ -162,25 +190,48 @@ def _cols(pj):
             if g.get('contribution') is not None]
 
 
-def _assert_pruned_equals_full(on, off, pts, per_diagram=True):
+def _assert_pruned_equals_full(on, off, pts, per_diagram=True,
+                               vertex_rule=True):
     """``on`` (pruned) against ``off`` (every diagram): the same values bit
     for bit, and the pruned run's records / groups / indices are the full
     run's that use no zero type, renumbered."""
     assert off['zero_vertex_types'] == []
+    assert off['zero_propagator_entries'] == []
     # what the saddle-zero filter would drop is exactly what was not built
+    # for a zero vertex type (a diagram left out for a zero propagator entry
+    # only is integrated to 0 by the full run: its eval column, below)
+    pos, n_zero, out = _positions(on, off)
+    if vertex_rule:
+        _assert_vertex_rule(on, off, pos)
+    # values
+    return _assert_values_and_records(on, off, pts, pos, out, per_diagram)
+
+
+def _assert_vertex_rule(on, off, pos):
+    """The saddle-zero filter drops nothing in the pruned run, and the full
+    run's diagrams with a zero type are exactly those it drops (plus one
+    kept per ell whose diagrams are all 0), each exactly 0."""
     assert set(on['phase_j_engine']['zero_diagrams_dropped'].values()) <= {0}
-    pos, n_zero, sigs = _positions(on, off)
-    n_all_zero_ells = sum(1 for ell, p in pos.items() if not p and n_zero[ell])
-    assert (sum(n_zero.values())
+    sigs = {FI.type_signature(t) for t in on['zero_vertex_types']}
+    by_type = {}
+    for r in off['diagrams']:
+        by_type[r['ell']] = by_type.get(r['ell'], 0) + _uses_zero_type(r, sigs)
+    n_all_zero_ells = sum(
+        1 for ell, p in pos.items()
+        if by_type.get(ell) and by_type[ell] == len(
+            [r for r in off['diagrams'] if r['ell'] == ell]))
+    assert (sum(by_type.values())
             == sum(off['phase_j_engine']['zero_diagrams_dropped'].values())
             + n_all_zero_ells)
-    # each diagram left out is exactly 0 (a sample on the large runs: the
-    # full run classifies a zero record on its first read)
-    zero_recs = [r for r in off['diagrams'] if _uses_zero(r, sigs)]
+    # each diagram left out for a zero type is exactly 0 (a sample on the
+    # large runs: the full run classifies a zero record on its first read)
+    zero_recs = [r for r in off['diagrams'] if _uses_zero_type(r, sigs)]
     for r in zero_recs[::max(1, len(zero_recs) // 500)]:
         assert FI._prefactor_exact_zero(r['combined_prefactor'],
                                         off['num_params'])
-    # values
+
+
+def _assert_values_and_records(on, off, pts, pos, out, per_diagram):
     if off.get('C_tau') is not None:
         assert _bits(on['C_tau']) == _bits(off['C_tau'])
     assert sorted(on['total_C_by_ell']) == sorted(off['total_C_by_ell'])
@@ -191,7 +242,7 @@ def _assert_pruned_equals_full(on, off, pts, per_diagram=True):
         assert (_bits([on['total_C_by_ell'][ell](*p) for p in pts])
                 == _bits([off['total_C_by_ell'][ell](*p) for p in pts]))
     # records: the full run's minus the zero ones, in order
-    kept = [r for r in off['diagrams'] if not _uses_zero(r, sigs)]
+    kept = [r for r in off['diagrams'] if not out(r)]
     assert len(on['diagrams']) == len(kept) == len(on['kernel_groups'])
     for a, b in zip(on['diagrams'], kept):
         assert a['ell'] == b['ell']
@@ -267,7 +318,7 @@ _CASES = {
                   {'tau_grid': None, 'points': [(0.0, 0.3, -0.5, 1.2),
                                                 (0.0, 0.0, 0.0, 0.0)]}),
     'mixed_k3_driven': (lambda: _cross_quartic(h=0.4, tag=' h'), 3, 1,
-                        [('dx', 1), ('dx', 1), ('dy', 1)],
+                        [('dx', 1), ('dy', 1), ('dy', 1)],
                         {'tau_grid': None, 'points': _PTS3}),
     'multiplicative_noise': (_multiplicative, 2, 1, [('dx', 1)] * 2, {}),
     'multiplicative_cross_noise': (_cross_noise, 2, 1,
@@ -275,6 +326,12 @@ _CASES = {
     'zero_user_parameter': (lambda: _cross_quartic(h=0.4, c=0.0, tag=' c0'),
                             2, 1, [('dx', 1)] * 2, {}),
 }
+
+
+#: the cases whose off-diagonal propagator entry is 0 at the saddle only
+#: (proportional to x* y* or x0* x1*): no edge is typed with it
+_EDGE_CASES = {'two_field_l2', 'o_n2_l1', 'mixed_k3_driven',
+               'multiplicative_cross_noise', 'zero_user_parameter'}
 
 
 @pytest.mark.parametrize('case', sorted(_CASES))
@@ -285,6 +342,11 @@ def test_pruned_run_is_the_full_run_without_the_zero_diagrams(case):
     off = _run(model, k, ell, ext, False, **kw)
     assert on['zero_vertex_types'], 'nothing pruned'
     assert len(on['diagrams']) < len(off['diagrams'])
+    if case in _EDGE_CASES:
+        assert sorted(map(tuple, on['zero_propagator_entries'])) == [
+            (0, 1), (1, 0)]
+    # no entry is skipped by integrate_diagram's δ threshold alone here
+    assert on['phase_j_engine']['zero_propagator_entries_threshold_only'] == []
     pts = (kw.get('points') if k >= 3 else _PTS2)
     _assert_pruned_equals_full(on, off, [tuple(p) for p in pts])
 
@@ -305,6 +367,36 @@ def test_zero_user_parameter_prunes_its_vertices():
     # x* != 0 here: c x^3 (and 3 c x* x^2) are 0 because c is
     assert any('c' in [str(v) for v in FI.SR(t.coefficient).variables()]
                for t in on['zero_vertex_types'])
+
+
+def test_zero_propagator_entries_alone_bit_identical(monkeypatch):
+    """The edge mask by itself (no vertex type left out): O(N) N=2 to one
+    loop and the two-field model, the off-diagonal entries 0 at the saddle
+    only.  The pruned run has fewer diagrams; every value is the same."""
+    monkeypatch.setattr(FI, 'zero_vertex_types', lambda *a, **k: [])
+    for model, ext in ((_o_n(2), [('dx0', 1)] * 2),
+                       (_cross_quartic(tag=' edges'), [('dx', 1)] * 2)):
+        on = _run(model, 2, 1, ext, True)
+        off = _run(model, 2, 1, ext, False)
+        assert on['zero_vertex_types'] == []
+        assert sorted(map(tuple, on['zero_propagator_entries'])) == [
+            (0, 1), (1, 0)]
+        assert len(on['diagrams']) < len(off['diagrams'])
+        _assert_pruned_equals_full(on, off, _PTS2, vertex_rule=False)
+
+
+def test_near_zero_saddle_prunes_no_edge():
+    """A drive giving a saddle of order 1e-10 on both fields: no value is 0,
+    so neither a type nor a propagator entry is left out."""
+    model = _cross_quartic_driven_both(1e-10)
+    on = _run(model, 2, 1, [('dx', 1)] * 2, True)
+    off = _run(model, 2, 1, [('dx', 1)] * 2, False)
+    sad = [complex(v) for k_, v in on['num_params'].items()
+           if 'star' in str(k_)]
+    assert sad and all(0 < abs(v) < 1e-8 for v in sad)
+    assert on['zero_vertex_types'] == [] == on['zero_propagator_entries']
+    assert len(on['diagrams']) == len(off['diagrams'])
+    _assert_pruned_equals_full(on, off, _PTS2)
 
 
 def _stage_names(monkeypatch):
@@ -451,8 +543,10 @@ def test_pruned_and_full_runs_never_share_a_cache_file(monkeypatch, first):
         names = _typed_names(seen)
         assert names
         if prune:
-            digest = DG.excluded_types_digest(res['zero_vertex_types'])
-            assert all(s.endswith('_zx' + digest) for s in names), names
+            assert res['zero_vertex_types'] and res['zero_propagator_entries']
+            suffixes = {s[s.index('_zx'):] for s in names if '_zx' in s}
+            assert len(suffixes) == 1 and len(names) == sum(
+                '_zx' in s for s in names), names
         else:
             assert not any('_zx' in s for s in names), names
 
@@ -465,6 +559,15 @@ def test_digest_is_stable_and_order_free():
     d = DG.excluded_types_digest(zt)
     assert d == DG.excluded_types_digest(list(reversed(zt)))
     assert d != DG.excluded_types_digest(zt[:-1])
+    # the propagator entries count, by field name when the maps are given
+    ent = [tuple(e) for e in res['zero_propagator_entries']]
+    assert ent
+    e1 = DG.excluded_types_digest(zt, ent)
+    assert e1 != d and e1 == DG.excluded_types_digest(zt, ent[::-1])
+    phys = {('dx', 1): 0, ('dy', 1): 1}
+    resp = {('xt', 1): 0, ('yt', 1): 1}
+    assert (DG.excluded_types_digest(zt, ent, resp, phys)
+            != DG.excluded_types_digest(zt, ent))
 
 
 # ── the rule ────────────────────────────────────────────────────────────────

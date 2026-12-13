@@ -554,14 +554,32 @@ def _forced_delta_edges(edge_info, propagator_data, zero_by_entry=None,
         key = (ei['pi'], ei['ri'])
         z = zero_by_entry.get(key)
         if z is None:
-            z = _smooth_part_is_exact_zero(C_mats, n_poles, key[0], key[1])
-            if z and have_g_ft:
-                z = _entry_is_provably_instantaneous(
-                    propagator_data, num_params, key[0], key[1])[0]
+            z = _smooth_part_provably_zero(propagator_data, num_params,
+                                           key[0], key[1], C_mats, n_poles,
+                                           have_g_ft)
             zero_by_entry[key] = z
         if z:
             out.add(i)
     return frozenset(out)
+
+
+def _smooth_part_provably_zero(propagator_data, num_params, pi, ri, C_mats,
+                               n_poles, have_g_ft):
+    """The forced-δ test of one entry ``G[pi, ri]`` of a propagator with at
+    least one pole (:func:`_forced_delta_edges`): every stored residue is an
+    exact zero and, with ``G_ft`` available, the entry contains no ω once
+    ``num_params`` are substituted.  :func:`zero_propagator_entries` (the
+    entries left out of the typing) uses this same test."""
+    z = _smooth_part_is_exact_zero(C_mats, n_poles, pi, ri)
+    if z and have_g_ft:
+        z = _entry_is_provably_instantaneous(
+            propagator_data, num_params, pi, ri)[0]
+    return bool(z)
+
+
+#: an edge whose δ coefficient is below this in modulus is never placed in
+#: a δ subset (``integrate_diagram``: it is "forced smooth")
+_DELTA_NEGLIGIBLE = 1e-15
 
 
 def _extract_exp_mode(sr_expr, tau_sym):
@@ -5255,20 +5273,13 @@ def zero_vertex_types(vertex_types, source_types, propagator_data,
     product test of the filter (:func:`_prefactor_exact_zero`) then holds
     for every such diagram: a finite product with an exact zero factor.
     """
-    ctx = _saddle_zero_values(propagator_data, num_params, external_fields)
-    if ctx is None or max_vertices is None:
+    kinds = _model_zero_kinds(vertex_types, source_types, propagator_data,
+                              num_params, external_fields,
+                              time_dependent_params)
+    if kinds is None or max_vertices is None:
         return []
-    vals, zero_names = ctx
-    prefixes = tuple(time_dependent_params or ())
-    zero, log_max = [], 0.0
-    for vt in list(vertex_types or ()) + list(source_types or ()):
-        kind, logv = _vertex_zero_kind(vt, vals, zero_names, num_params,
-                                       prefixes)
-        if kind == 'bad':
-            return []
-        if kind == 'zero':
-            zero.append(vt)
-        log_max = max(log_max, logv)
+    zero = [vt for vt, kind, _ in kinds if kind == 'zero']
+    log_max = max([logv for _, _, logv in kinds] + [0.0])
     if not zero:
         return []
     try:
@@ -5282,6 +5293,92 @@ def zero_vertex_types(vertex_types, source_types, propagator_data,
                for vt in zero):
         return []
     return zero
+
+
+def _model_zero_kinds(vertex_types, source_types, propagator_data,
+                      num_params, external_fields, time_dependent_params=()):
+    """``[(type, kind, log weight)]`` over the model's vertex and source
+    types (:func:`_vertex_zero_kind`), or ``None`` when nothing may be left
+    out of the typing: the run-level conditions fail
+    (:func:`_saddle_zero_values`) or some type is ``'bad'``."""
+    ctx = _saddle_zero_values(propagator_data, num_params, external_fields)
+    if ctx is None:
+        return None
+    vals, zero_names = ctx
+    prefixes = tuple(time_dependent_params or ())
+    out = []
+    for vt in list(vertex_types or ()) + list(source_types or ()):
+        kind, logv = _vertex_zero_kind(vt, vals, zero_names, num_params,
+                                       prefixes)
+        if kind == 'bad':
+            return None
+        out.append((vt, kind, logv))
+    return out
+
+
+def zero_propagator_entries(propagator_data, num_params, external_fields,
+                            vertex_types, source_types,
+                            time_dependent_params=()):
+    r"""``(entries, threshold_only)``: the propagator entries ``(pi, ri)``
+    (physical row, response column) that are EXACTLY 0 at the run's values,
+    as a sorted tuple, and the entries kept although ``integrate_diagram``
+    skips them only through its δ threshold.
+
+    An entry is in ``entries`` when its smooth part is provably zero (the
+    forced-δ test of ``integrate_diagram``, :func:`_smooth_part_provably_zero`:
+    every residue an exact zero and no ω in its ``G_ft`` entry) and its δ
+    coefficient is exactly 0 (the stored δ-matrix entry and the value
+    ``integrate_diagram`` reads, ``G_t_delta_coeff``).  ``integrate_diagram``
+    builds no subset for a diagram with such an edge (the edge may be
+    neither smooth nor δ), so such a diagram contributes exactly 0 and the
+    typing may leave it out.  ``threshold_only`` lists the entries whose
+    smooth part is provably zero and whose δ coefficient is nonzero but
+    below ``_DELTA_NEGLIGIBLE``: ``integrate_diagram`` skips their δ branch
+    too, but no float threshold decides the typing, so they stay typed.
+
+    Nothing is returned (``((), ())``) unless the run-level conditions of
+    :func:`zero_vertex_types` hold (numeric values with one exactly 0,
+    ``external_fields``, complete pole data with at least one pole, no
+    ``_SUBSET_HOOK``), no type of the model is ``'bad'`` (in particular no
+    ``ConvVertexType``: a dressed line has a smooth part of its own) and no
+    pole deformation is set (its passes have other residues)."""
+    if propagator_data is None or propagator_data.get(
+            'pole_deformation') is not None:
+        return (), ()
+    if _model_zero_kinds(vertex_types, source_types, propagator_data,
+                         num_params, external_fields,
+                         time_dependent_params) is None:
+        return (), ()
+    try:
+        C_mats = propagator_data['C_mats']
+        n_poles = len(propagator_data['pole_vals'])
+        M0 = C_mats[0]
+        n_rows, n_cols = ((M0.nrows(), M0.ncols()) if hasattr(M0, 'nrows')
+                          else tuple(np.shape(M0))[:2])
+        have_g_ft = (propagator_data.get('G_ft') is not None
+                     and propagator_data.get('omega') is not None)
+        ptd = PropagatorTD(propagator_data, num_params)
+        G_t = ptd.G_t_obj()
+        delta = G_t.get('delta') if isinstance(G_t, dict) else None
+    except Exception:
+        return (), ()
+    entries, band = [], []
+    for pi in range(n_rows):
+        for ri in range(n_cols):
+            try:
+                if not _smooth_part_provably_zero(
+                        propagator_data, num_params, pi, ri, C_mats,
+                        n_poles, have_g_ft):
+                    continue
+                dc = complex(ptd.delta_coeff(pi, ri))
+                raw_zero = delta is None or _is_exact_zero(delta[pi, ri])
+            except Exception:
+                continue
+            if dc == 0 and raw_zero:
+                entries.append((pi, ri))
+            elif abs(dc) < _DELTA_NEGLIGIBLE:
+                band.append((pi, ri))
+    return tuple(entries), tuple(band)
 
 
 def type_signature(vt):
@@ -6915,7 +7012,7 @@ def integrate_diagram(
     branch_edge_indices: list[int] = []
     forced_smooth_indices: list[int] = []
     for i in range(n_edges):
-        if abs(complex(edge_info[i]['delta_coeff'])) < 1e-15:
+        if abs(complex(edge_info[i]['delta_coeff'])) < _DELTA_NEGLIGIBLE:
             forced_smooth_indices.append(i)
         else:
             branch_edge_indices.append(i)

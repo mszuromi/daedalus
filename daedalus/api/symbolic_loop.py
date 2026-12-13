@@ -1818,14 +1818,17 @@ def _refuse_truncated_reference(result):
 
 def _refuse_pruned_reference(result, num_params, not_numeric):
     """Refuse (``pruned_reference``) a supplied reference computed without
-    the diagrams whose vertex types are 0 at its values
-    (``compute_cumulants(prune_zero_vertices=True)``, the default: a
-    nonempty ``result['zero_vertex_types']``) when one of the names whose
+    the diagrams whose vertex types or propagator entries are 0 at its
+    values (``compute_cumulants(prune_zero_vertices=True)``, the default: a
+    nonempty ``result['zero_vertex_types']`` or
+    ``result['zero_propagator_entries']``) when one of the names whose
     value is exactly 0 is not replaced by 0 here (``not_numeric``: the
     symbols of the field and the saddles given in closed form): those
     diagrams are then not 0 as functions of the symbols.  With every such
     name at 0 they are 0 here as well, and the reference serves."""
-    zero = result.get('zero_vertex_types') if isinstance(result, dict) else None
+    zero = (list(result.get('zero_vertex_types') or ())
+            + [f'G{tuple(e)}' for e in result.get('zero_propagator_entries')
+               or ()]) if isinstance(result, dict) else None
     if not zero:
         return
     kept = sorted(str(n) for n, v in num_params.items()
@@ -1833,8 +1836,8 @@ def _refuse_pruned_reference(result, num_params, not_numeric):
     if kept:
         raise SymbolicLoopRefused(
             'pruned_reference', f'the supplied result= was computed without '
-            f'the diagrams of {len(zero)} vertex/source type(s) that are 0 '
-            f'at its values ({", ".join(str(t) for t in zero)}), but {kept} '
+            f'the diagrams of {len(zero)} vertex/source type(s) or propagator '
+            f'entries that are 0 at its values ({", ".join(str(t) for t in zero)}), but {kept} '
             f'(0 there) stay symbolic here, so those diagrams are not 0: '
             f'recompute it with compute_cumulants(..., '
             f'prune_zero_vertices=False), or leave result= out')
