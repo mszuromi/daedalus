@@ -9,7 +9,10 @@ The state-space route's stationary resolvent solves
   leading axes, a LAPACK ``?trsyl`` leaf) against a dense solve of the
   Kronecker sum, for every split ``_split_plan`` can choose, triangular /
   reversed / Schur entries, scalar axes, real and complex models, and the
-  shifted solves of the C0 output.
+  shifted solves of the C0 output;
+* the factorised stationary states of downsets that split into parts joined
+  by no edge (``SubsetSS.stationary``) against the solved ones, with the
+  parts' active edges interleaved in the downset's axis order.
 """
 import os
 import sys
@@ -21,6 +24,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
+from daedalus.api import _realization as RZ                                   # noqa: E402
 import daedalus.engine.integration.time_domain.statespace as SS               # noqa: E402
 
 
@@ -166,3 +170,66 @@ def test_large_block_structured_matches_per_axis_jacobi():
         yt = e.from_basis(yt, ax)
     assert np.abs(y - yt.real).max() <= 1e-13 * np.abs(yt).max()
     assert rho <= 1e-14
+
+
+# ── factorised stationary states ─────────────────────────────────────────
+
+def _model(rng):
+    """Entries (i, i) of mixed sizes and kinds (Schur, triangular)."""
+    spec = [(2, 'full'), (3, 'upper'), (2, 'lower'), (3, 'full'), (2, 'full'),
+            (1, 'upper')]
+    ents = {}
+    for i, (n, kind) in enumerate(spec):
+        ents[(i, i)] = RZ.EntryRealization(
+            a=_hurwitz(rng, n, kind), b=rng.normal(size=n),
+            c=rng.normal(size=n), d=0.0, n_states=n)
+    return SS._ModelOps(types.SimpleNamespace(A=np.zeros((1, 1)),
+                                              entries=ents))
+
+
+def _subset(model):
+    # vertices 0, 1, 2, 3; one free external time tau.  0 -> 2 (e2),
+    # 2 -> 3 (e5); 1 alone.  Downset {0, 1, 2}: parts {0, 2} (active e0, e3)
+    # and {1} (active e1, e4), interleaved in the downset's order
+    # (0, 1, 3, 4)
+    rows = [([-1.0, 0.0, 0.0, 0.0], [0.0], 0.0),     # e0: 0 -> time 0
+            ([0.0, -1.0, 0.0, 0.0], [1.0], 0.0),     # e1: 1 -> tau
+            ([-1.0, 0.0, 1.0, 0.0], [0.0], 0.0),     # e2: 0 -> 2
+            ([0.0, 0.0, -1.0, 0.0], [0.0], 0.0),     # e3: 2 -> time 0
+            ([0.0, -1.0, 0.0, 0.0], [0.0], 0.0),     # e4: 1 -> time 0
+            ([0.0, 0.0, -1.0, 1.0], [0.0], 0.0),     # e5: 2 -> 3
+            ]
+    ents = [model.entry(i, i) for i in range(5)] + [model.entry(5, 5)]
+    rows.append(([0.0, 0.0, 0.0, -1.0], [1.0], 0.0))  # e6: 3 -> tau
+    ents.append(model.entry(5, 5))
+    return SS.SubsetSS(model, ents, rows, 4, 1)
+
+
+def test_factorised_stationary_states_match_solved(monkeypatch):
+    rng = np.random.default_rng(5)
+    model = _model(rng)
+    sub = _subset(model)
+    C = SS._counters()
+    f0 = C.get('ss_stationary_factored', 0)
+    xf = sub.stationary()
+    n_fac = SS._counters().get('ss_stationary_factored', 0) - f0
+    assert n_fac >= 3          # {0,1}, {0,1,2}, {0,1,2,3} at least
+    assert sub._parts(frozenset({0, 1, 2})) == [frozenset({0, 2}),
+                                                frozenset({1})]
+    assert sub._parts(frozenset({0, 2})) is None
+    rho_f = sub.rho
+    vals_f = [sub.evaluate([t]) for t in (0.8, -0.5, 1.9)]
+
+    monkeypatch.setattr(SS, 'STATIONARY_FACTORISE', False)
+    sub2 = _subset(model)
+    xs = sub2.stationary()
+    vals_s = [sub2.evaluate([t]) for t in (0.8, -0.5, 1.9)]
+    assert set(xf) == set(xs)
+    for J in xs:
+        assert xf[J].shape == xs[J].shape, J
+        scale = np.abs(xs[J]).max()
+        assert np.abs(xf[J] - xs[J]).max() <= 1e-13 * scale, J
+    for a, b in zip(vals_f, vals_s):
+        assert abs(a - b) <= 1e-13 * abs(b)
+    # the product's residual estimate is the parts' summed: same order
+    assert 0.0 <= rho_f <= 1e-13 and 0.0 <= sub2.rho <= 1e-13

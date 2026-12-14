@@ -149,6 +149,9 @@ Numerics
   the original basis, up to ``REFINE_STEPS`` times, keeping the best (a
   plain Schur-basis solve loses up to ~3e-13 on graded realizations).  Divisions are by sums
   of eigenvalues of Hurwitz factors only: no eigenvalue gap enters.
+* **Disconnected downsets**: a downset whose vertices split into parts joined
+  by no edge has the tensor product of its parts' stationary states (axes in
+  its active-edge order), with no solve (``SubsetSS.stationary``).
 * **Segments and impulses** ``exp(G L) x`` / ``c e^{a t} b`` by the
   Al-Mohy-Higham (2011) truncated-Taylor action with the trace shift: no
   squaring (measured here: scipy's ``expm`` of a 2 x 2 propagator block is
@@ -278,6 +281,10 @@ STRUCT_GROUP_MAX = 512
 #: the structured solve's cost model: one Python-level leaf call costs as
 #: much as this many leaf flops (``_split_plan``)
 STRUCT_CALL_FLOPS = 20000
+#: build the stationary state of a downset whose vertices split into parts
+#: joined by no edge as the tensor product of the parts' states
+#: (``SubsetSS.stationary``) instead of solving for it
+STATIONARY_FACTORISE = True
 #: a subset with more stationary downsets than this is declined
 MAX_DOWNSETS = 50000
 #: bytes of dense segment generators kept across calls (LRU)
@@ -498,7 +505,8 @@ def _FI():
 
 _COUNTER_KEYS = (
     'ss_subsets_built', 'ss_subsets_declined', 'ss_evals',
-    'ss_stationary_builds', 'ss_resolvent_solves', 'ss_refinements',
+    'ss_stationary_builds', 'ss_stationary_factored',
+    'ss_resolvent_solves', 'ss_refinements',
     'ss_segments_taylor', 'ss_taylor_matvecs', 'ss_segments_triangular',
     'ss_segments_scaled',
     'ss_batch_points', 'ss_prefetch_hits',
@@ -2400,7 +2408,44 @@ class SubsetSS:
         return w, b
 
     # ── stationary states (cached) ────────────────────────────────────
+    def _parts(self, J):
+        """The parts of downset ``J`` joined by none of its internal edges
+        (its connected components), each a downset itself (a vertex's
+        predecessors lie in ``J`` and share its part), ordered by their
+        least vertex; ``None`` when ``J`` is connected."""
+        if len(J) < 2:
+            return None
+        seen = set()
+        parts = []
+        for v0 in sorted(J):
+            if v0 in seen:
+                continue
+            comp = {v0}
+            stack = [v0]
+            while stack:
+                v = stack.pop()
+                for w in self.preds[v] | (self.succs[v] & J):
+                    if w not in comp:
+                        comp.add(w)
+                        stack.append(w)
+            seen |= comp
+            parts.append(frozenset(comp))
+            if len(parts) == 1 and len(comp) == len(J):
+                return None
+        return parts
+
     def stationary(self):
+        """The stationary states ``X_J`` of the downsets of ``free0``:
+        ``X_J = (-M_J)^{-1} sum_{v in max J} F_v X_{J - v}`` (module
+        docstring, (c)); missing entries are zero.  A downset that splits
+        into parts ``J_1, ..., J_m`` joined by no edge (``_parts``) takes
+        ``X_J = X_{J_1} (x) ... (x) X_{J_m}`` (axes in ``J``'s active-edge
+        order), exactly: no edge joins two parts, so ``J``'s active edges
+        are the parts' (``M_J = M_{J_1} (+) ... (+) M_{J_m}``), each
+        ``F_v`` of a maximal ``v`` of ``J_i`` acts on ``J_i``'s axes only,
+        and the product solves the equation by induction from ``X_{empty}
+        = 1``.  Its residual (``rho``, the error estimate) is the parts'
+        summed: to first order the product's relative residual."""
         with self._lock:
             if self._stat is not None:
                 return self._stat
@@ -2408,26 +2453,39 @@ class SubsetSS:
             dt = self.model.dtype
             x = {frozenset(): np.ones((), dtype=dt)}
             acts = {frozenset(): ()}
+            rhos = {}
             for J in self._stat_downsets:
                 if not J:
                     continue
                 actJ = self._act(J, None)
                 acts[J] = actJ
-                r = None
-                for v in self._maximal(J):
-                    I = J - {v}
-                    xI = x.get(I)
-                    if xI is None:
+                parts = self._parts(J) if STATIONARY_FACTORISE else None
+                if parts is not None:
+                    if any(P not in x for P in parts):
+                        continue        # a zero factor: X_J = 0
+                    args = []
+                    for P in parts:
+                        args += [x[P], list(acts[P])]
+                    x[J] = np.einsum(*args, list(actJ))
+                    rho = sum(rhos[P] for P in parts)
+                    _count('ss_stationary_factored')
+                else:
+                    r = None
+                    for v in self._maximal(J):
+                        I = J - {v}
+                        xI = x.get(I)
+                        if xI is None:
+                            continue
+                        f = _Fire(self, acts[I], self.in_edges[v],
+                                  self.out_edges[v], actJ)
+                        term = f(xI)
+                        r = term if r is None else r + term
+                    if r is None:
                         continue
-                    f = _Fire(self, acts[I], self.in_edges[v],
-                              self.out_edges[v], actJ)
-                    term = f(xI)
-                    r = term if r is None else r + term
-                if r is None:
-                    continue
-                sd = self.model.solve_data(tuple(self.edge_ops[e]
-                                                 for e in actJ))
-                x[J], rho = sd.solve_neg(r, want_residual=True)
+                    sd = self.model.solve_data(tuple(self.edge_ops[e]
+                                                     for e in actJ))
+                    x[J], rho = sd.solve_neg(r, want_residual=True)
+                rhos[J] = rho
                 if rho > self.rho:
                     self.rho = rho
             self._stat = x
