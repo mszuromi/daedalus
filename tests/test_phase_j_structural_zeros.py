@@ -838,14 +838,22 @@ def test_public_spike_reset_one_way_unchanged(spike_dir, cfg):
     with _in_dir(spike_dir):
         model = dd.load_model(_SPIKE)[0]
         # warm-up: a build from a fresh cache and one loaded from it can
-        # differ at rounding level (plan §4.4), so compare two warm builds
+        # differ at rounding level (plan §4.4), so compare two warm builds.
+        # Every diagram typed: the subsets this rule skips are counted.
+        _run(model, prune_zero_vertices=False, **kw)
+        on, c_on = _run(model, prune_zero_vertices=False, **kw)
+        again, _c = _run(model, prune_zero_vertices=False, **kw)
+        # the default run never types an edge on an entry that is exactly 0
+        # (here the entries from population 1 into population 2): no more
+        # subsets to skip, the same values
         _run(model, **kw)
-        on, c_on = _run(model, **kw)
-        again, _c = _run(model, **kw)
+        pruned, c_pr = _run(model, **kw)
     _assert_bit_identical(on, again)
     _frozen_close(f"spike_{'k3_tree' if cfg['k'] == 3 else 'k2_ell1'}|", on)
     assert any(np.any(v != 0) for v in on.values())
     assert c_on['forced_delta_pruned'] > 0
+    assert c_pr['forced_delta_pruned'] <= c_on['forced_delta_pruned']
+    _assert_bit_identical(pruned, on)
 
 
 # (G: the A/B against the pre-M2a engine of git revision 8aad964, flag on,
