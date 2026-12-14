@@ -140,9 +140,11 @@ Numerics
 * **Resolvents** ``(-M)^{-1} r`` in the per-edge Schur basis (exact
   identity / reversal for triangular ``a_e``, e.g. Erlang chains; complex
   Schur otherwise): the Kronecker sum of upper-triangular factors is upper
-  triangular, solved by a vectorised back substitution (Jacobi sweeps on the
-  nilpotent strictly-upper part: exact after ``1 + Σ(n_e - 1)`` sweeps and
-  operation-for-operation the back substitution), then mapped back and,
+  triangular, solved by an exact per-axis back substitution (Bartels-Stewart
+  over the axes: back substitution over the leading axes one index at a
+  time, each remaining block one LAPACK ``?trsyl`` triangular Sylvester
+  solve of two flattened axis groups; about ``N (N_A + N_B)`` flops, nothing
+  ``N x N`` built; ``_split_plan`` picks the split), then mapped back and,
   when a unitary (complex Schur) factor was used, refined on the residual in
   the original basis, up to ``REFINE_STEPS`` times, keeping the best (a
   plain Schur-basis solve loses up to ~3e-13 on graded realizations).  Divisions are by sums
@@ -201,9 +203,12 @@ is charged against ``PHASE_J_MEM_BUDGET_GB`` through the Phase J memory pre-pass
 ``PhaseJResourceError`` before anything is allocated.  A segment system is
 checked the same way (its working set alone) when it is first built, at the
 first evaluation that needs it.  Not charged: the module's caches that
-outlive a run (dense segment generators and the small resolvent blocks'
-dense operators, one LRU capped at ``DENSE_CACHE_BYTES``; the last
-``_REAL_CACHE_MAX`` realizations).
+outlive a run (dense segment generators and Kronecker sums, one LRU capped
+at ``DENSE_CACHE_BYTES``; the last ``_REAL_CACHE_MAX`` realizations) and
+the structured resolvent solve's matrices (per group of axes, shared by the
+patterns with the same entries there: triangular Kronecker sums of at most
+``STRUCT_GROUP_MAX`` squared entries and their basis changes), kept with
+the realization until ``release_solve_data``.
 """
 from __future__ import annotations
 
@@ -266,12 +271,13 @@ TRI_DENSE_MAX = 600
 TAYLOR_S_HARD = 2000
 #: refinement steps of a resolvent solve done in a unitary Schur basis
 REFINE_STEPS = 2
-#: a resolvent block up to this many entries is solved by one dense
-#: back substitution (``scipy.linalg.solve_triangular`` on the cached
-#: upper-triangular Kronecker sum in the per-edge triangular basis: the
-#: same back substitution the Jacobi sweeps perform, in one call); larger
-#: blocks keep the matrix-free sweeps
-DENSE_SOLVE_MAX = 256
+#: the structured solve's Sylvester leaf: each of its two sides (flattened
+#: axes) at most this many entries (its dense triangular Kronecker sum is
+#: kept, shared by the model's patterns)
+STRUCT_GROUP_MAX = 512
+#: the structured solve's cost model: one Python-level leaf call costs as
+#: much as this many leaf flops (``_split_plan``)
+STRUCT_CALL_FLOPS = 20000
 #: a subset with more stationary downsets than this is declined
 MAX_DOWNSETS = 50000
 #: bytes of dense segment generators kept across calls (LRU)
@@ -931,6 +937,7 @@ class _ModelOps:
         for key, ent in real.entries.items():
             self.entries[key] = _EntryOps(ent, self.dtype)
         self._solve_data = {}
+        self._sides = {}
         self._extra = {}
         self._lock = threading.RLock()
 
@@ -949,6 +956,7 @@ class _ModelOps:
         self.dtype = state['dtype']
         self.entries = {}
         self._solve_data = {}
+        self._sides = {}
         self._extra = {}
         self._lock = threading.RLock()
 
@@ -1134,6 +1142,7 @@ class _ModelOps:
         first use, bit-identically: it is a function of the entries only)."""
         with self._lock:
             self._solve_data = {}
+            self._sides = {}
 
     def solve_data(self, ents):
         """Resolvent data for a tensor whose axes carry the entries ``ents``
@@ -1142,7 +1151,7 @@ class _ModelOps:
         with self._lock:
             sd = self._solve_data.get(key)
             if sd is None:
-                sd = _SolveData(ents, self.is_real)
+                sd = _SolveData(ents, self.is_real, self._sides)
                 self._solve_data[key] = sd
             return sd
 
@@ -1150,10 +1159,140 @@ class _ModelOps:
 _SD_SERIAL = itertools.count()
 
 
+def _trsyl(cplx):
+    from scipy.linalg import lapack
+    return lapack.ztrsyl if cplx else lapack.dtrsyl
+
+
+def _trtrs(cplx):
+    from scipy.linalg import lapack
+    return lapack.ztrtrs if cplx else lapack.dtrtrs
+
+
+def _prod(xs):
+    out = 1
+    for x in xs:
+        out *= int(x)
+    return out
+
+
+def _split_plan(shape):
+    """``(d, k)`` for a resolvent block whose nontrivial axes have the sizes
+    ``shape``: the structured solve back-substitutes over the first ``d``
+    axes one index at a time and solves each remaining block as one
+    triangular Sylvester equation whose two sides are the axes
+    ``d:d+k`` and ``d+k:`` flattened (``_SolveData._solve_struct``).  The
+    cheapest by the cost model ``(leaf calls) x STRUCT_CALL_FLOPS + (flops)``
+    with ``(flops) = N (N_A + N_B)`` (the leaves) ``+ N sum(lead) / 2`` (the
+    back-substitution updates), each side at most ``STRUCT_GROUP_MAX``
+    entries."""
+    q = len(shape)
+    N = _prod(shape)
+    best = None
+    for d in range(q):
+        tail = shape[d:]
+        calls = _prod(shape[:d])
+        upd = N * sum(shape[:d]) / 2.0
+        for k in range(1, len(tail) + 1):
+            na, nb = _prod(tail[:k]), _prod(tail[k:])
+            if max(na, nb) > STRUCT_GROUP_MAX and not (
+                    k == 1 and len(tail) == 1):
+                continue
+            cost = calls * STRUCT_CALL_FLOPS + N * (na + nb) + upd
+            if best is None or cost < best[0]:
+                best = (cost, d, k)
+    if best is None:                    # every side too large: one axis
+        return q - 1, 1
+    return best[1], best[2]
+
+
+class _Side:
+    """One side of the Sylvester leaf: consecutive nontrivial axes
+    flattened (lexicographic order), shared by every pattern of the model
+    with the same entries there (``_ModelOps._sides``).  ``T``: the dense
+    Kronecker sum of the per-edge triangular factors ``T_e`` (upper
+    triangular); the basis change ``x_orig = F x_tri``: ``None``
+    (identity), ``perm`` (index reversals only: an exact index permutation,
+    its own inverse) or the dense unitary ``U`` (and ``U^H``).  Built on
+    first use:
+    ``conj(T)`` (the complex ``?trsyl``'s right side) and the dense
+    Kronecker sum of the original ``a_e`` (``_SolveData.apply_M``)."""
+    __slots__ = ('ents', 'N', 'T', 'perm', 'U', 'Uh', '_Tc', '_orig')
+
+    def __init__(self, ents, dt):
+        self.ents = ents
+        shape = tuple(e.n for e in ents)
+        self.N = _prod(shape)
+        self.perm = self.U = self.Uh = self._Tc = self._orig = None
+        if not ents:
+            self.T = np.zeros((1, 1), dtype=dt, order='F')
+            return
+        # Fortran order: LAPACK takes it without a copy per call
+        self.T = np.asfortranarray(_kron_sum_dense(ents, dt, attr='T'))
+        if any(e.kind == 'schur' for e in ents):
+            U = np.ones((1, 1), dtype=dt)
+            for e in ents:
+                if e.kind == 'schur':
+                    f = np.asarray(e.U, dtype=dt)
+                elif e.kind == 'lower':
+                    f = np.eye(e.n, dtype=dt)[::-1]
+                else:
+                    f = np.eye(e.n, dtype=dt)
+                U = np.kron(U, f)
+            self.U, self.Uh = U, U.conj().T.copy()
+        elif any(e.kind == 'lower' for e in ents):
+            idx = np.arange(self.N).reshape(shape)
+            for ax, e in enumerate(ents):
+                if e.kind == 'lower':
+                    idx = np.flip(idx, axis=ax)
+            self.perm = np.ascontiguousarray(idx).reshape(-1)
+
+    def Tconj(self):
+        if self._Tc is None:
+            self._Tc = np.asfortranarray(np.conj(self.T))
+        return self._Tc
+
+    def orig(self):
+        """``(⊕ a_e, (⊕ a_e)^T)`` over this side, original basis, the
+        entries' dtype (a ``1 x 1`` zero for no axes)."""
+        if self._orig is None:
+            if self.ents:
+                A = _kron_sum_dense(self.ents, self.ents[0].a.dtype)
+            else:
+                A = np.zeros((1, 1))
+            self._orig = (A, np.ascontiguousarray(A.T))
+        return self._orig
+
+
+class _Plan:
+    """The structured solve of one pattern in one arithmetic (real /
+    complex): ``lead`` the ``(entry, T_e)`` of the back-substituted axes,
+    ``A`` / ``B`` the two ``_Side`` of the Sylvester leaf (shared)."""
+    __slots__ = ('cplx', 'dt', 'lead', 'A', 'B', 'TBop', 'tranb', 'trsyl',
+                 'trtrs', 'shape')
+
+    def __init__(self, nontriv, d, k, cplx, side):
+        dt = complex if cplx else float
+        ents = [e for _ax, e in nontriv]
+        self.cplx, self.dt = cplx, dt
+        self.lead = [(e, np.asarray(e.T, dtype=dt)) for e in ents[:d]]
+        self.A = side(tuple(ents[d:d + k]), cplx)
+        self.B = side(tuple(ents[d + k:]), cplx)
+        # A Y + Y T_B^T = C: LAPACK ?trsyl with op(B) = T_B^T ('T'; the
+        # complex routine takes 'C' only: B = conj(T_B))
+        if cplx:
+            self.TBop, self.tranb = self.B.Tconj(), 'C'
+        else:
+            self.TBop, self.tranb = self.B.T, 'T'
+        self.trsyl = _trsyl(cplx)
+        self.trtrs = _trtrs(cplx)
+        self.shape = tuple(e.n for e in ents[:d]) + (self.A.N, self.B.N)
+
+
 class _SolveData:
     """``(⊕ a_e) y = -r`` for one active-edge pattern."""
 
-    def __init__(self, ents, is_real):
+    def __init__(self, ents, is_real, sides=None):
         self.ents = ents
         self.shape = tuple(e.n for e in ents)
         self.is_real = is_real
@@ -1166,11 +1305,19 @@ class _SolveData:
             lam = lam.real
         self.lam = lam
         self.nontriv = [(ax, e) for ax, e in enumerate(ents) if e.n > 1]
-        self.sweeps = 1 + sum(e.n - 1 for e in ents)
         self.unitary = any(e.kind == 'schur' for e in ents)
         self.scalar = sum(e.lam for e in ents if e.n == 1)
         self.size = int(np.prod(self.shape, dtype=np.int64)) if ents else 1
         self.serial = next(_SD_SERIAL)
+        # complex arithmetic needed whatever the right-hand side
+        self._cplx = bool(self.unitary or np.iscomplexobj(lam)
+                          or any(np.iscomplexobj(e.T) for _ax, e in
+                                 self.nontriv))
+        self._split = None
+        self._plans = {}
+        self._gM = None
+        # the model's shared ``_Side`` objects (``_ModelOps._sides``)
+        self._sides = {} if sides is None else sides
 
     def kron_sum(self, dtype, attr='a'):
         """The dense Kronecker sum ``⊕ a_e`` (``attr='a'``) or ``⊕ T_e``
@@ -1185,37 +1332,135 @@ class _SolveData:
         _dense_put(key, M, M.nbytes)
         return M
 
-    def _dense_ops(self):
-        """For a block of at most ``DENSE_SOLVE_MAX`` entries: ``(U, U^H,
-        T, M)``, the Kronecker product of the per-edge basis changes
-        (identity, the index reversal, the unitary Schur factor), the
-        upper-triangular ``⊕ T_e`` and the original ``⊕ a_e``, all dense and
-        cached: a solve is then two matvecs and one back substitution."""
-        hit = _dense_get(('sdops', self.serial))
-        if hit is not None:
-            return hit[0]
-        cplx = np.iscomplexobj(self.lam) or self.unitary
-        dt = complex if cplx else float
-        U = np.ones((1, 1), dtype=dt)
-        for e in self.ents:
-            if e.kind == 'schur':
-                f = np.asarray(e.U, dtype=dt)
-            elif e.kind == 'lower':
-                f = np.eye(e.n, dtype=dt)[::-1]
+    # ── the structured solve ──────────────────────────────────────────
+    def _plan(self, cplx):
+        P = self._plans.get(cplx)
+        if P is None:
+            if self._split is None:
+                self._split = _split_plan(tuple(e.n for _ax, e in
+                                                self.nontriv))
+            d, k = self._split
+            P = self._plans[cplx] = _Plan(self.nontriv, d, k, cplx,
+                                          self._side)
+        return P
+
+    def _side(self, ents, cplx):
+        key = (tuple(id(e) for e in ents), cplx)
+        sd = self._sides.get(key)
+        if sd is None:
+            sd = self._sides.setdefault(
+                key, _Side(ents, complex if cplx else float))
+        return sd
+
+    def _group_M(self):
+        """``(A_A, A_B^T, N_A, N_B)``: the dense Kronecker sums of the
+        original ``a_e`` over the two sides of a leaf-only split (``d =
+        0``): ``M y = A_A Y + Y A_B^T + (scalar) Y`` with ``Y`` the block as
+        an ``N_A x N_B`` matrix (``A_B^T`` ``None``: no ``B`` axes); ``False`` when the split back-substitutes
+        over leading axes (``apply_M`` then works per axis)."""
+        g = self._gM
+        if g is None:
+            if self._split is None:
+                self._split = _split_plan(tuple(e.n for _ax, e in
+                                                self.nontriv))
+            d, k = self._split
+            if d:
+                g = False
             else:
-                f = np.eye(e.n, dtype=dt)
-            U = np.kron(U, f)
-        ops = (U, U.conj().T.copy(), self.kron_sum(dt, 'T'),
-               self.kron_sum(self.ents[0].a.dtype if self.ents else float))
-        _dense_put(('sdops', self.serial), ops,
-                   sum(int(x.nbytes) for x in ops))
-        return ops
+                ents = [e for _ax, e in self.nontriv]
+                sa = self._side(tuple(ents[:k]), self._cplx)
+                sb = self._side(tuple(ents[k:]), self._cplx)
+                g = (sa.orig()[0], sb.orig()[1] if sb.ents else None, sa.N,
+                     sb.N)
+            self._gM = g
+        return g
+
+    def _leaf(self, P, b, s):
+        """``Y`` with ``(T_A + s I) Y + Y T_B^T = b`` (LAPACK ?trsyl: the
+        back substitution of the triangular Kronecker sum, two sides at a
+        time; ``?trtrs`` when the ``B`` side has no axes)."""
+        if s == 0:
+            A = P.A.T
+        else:
+            A = P.A.T.copy(order='F')
+            A.flat[::P.A.N + 1] += s
+        if not P.B.ents:
+            # one side only: a plain triangular solve (LAPACK ?trtrs; ?trsyl
+            # with a 1 x 1 zero right side is the same back substitution,
+            # slower)
+            X, info = P.trtrs(A, b)
+            if info != 0:
+                raise RuntimeError(f'?trtrs: info {info}')
+            return X
+        X, scale, info = P.trsyl(A, P.TBop, b, tranb=P.tranb)
+        if info < 0:
+            raise RuntimeError(f'?trsyl: illegal argument {-info}')
+        return X if scale == 1.0 else X / scale
+
+    def _back(self, P, b, s, lvl):
+        """``y`` with ``(s + ⊕ T_e) y = b`` over the axes from ``lvl`` on
+        (triangular basis): back substitution over axis ``lvl``, one shifted
+        solve of the rest per index."""
+        if lvl == len(P.lead):
+            return self._leaf(P, b, s)
+        T = P.lead[lvl][1]
+        n = T.shape[0]
+        y = np.empty(b.shape, dtype=P.dt)
+        for i in range(n - 1, -1, -1):
+            bi = b[i]
+            if i < n - 1:
+                bi = bi - np.tensordot(T[i, i + 1:], y[i + 1:], axes=(0, 0))
+            y[i] = self._back(P, bi, s + T[i, i], lvl + 1)
+        return y
+
+    def _solve_struct(self, r, z):
+        """``y`` with ``(⊕ a_e − z) y = −r`` by the exact per-axis back
+        substitution of the triangular Kronecker sum (Bartels-Stewart over
+        the axes): the per-edge basis changes, back substitution over the
+        leading axes of the split, one LAPACK ?trsyl per leaf.  About
+        ``N (N_A + N_B)`` flops and ``N_A^2 + N_B^2`` of matrices; nothing
+        ``N x N``."""
+        cplx = (self._cplx or np.iscomplexobj(r)
+                or (z != 0 and complex(z).imag != 0))
+        P = self._plan(cplx)
+        x = np.asarray(r, dtype=P.dt).reshape(P.shape)
+        for ax, (e, _T) in enumerate(P.lead):
+            x = e.to_basis(x, ax)
+        A, B = P.A, P.B
+        if A.U is not None:
+            x = np.matmul(A.Uh, x)
+        elif A.perm is not None:
+            x = x[..., A.perm, :]
+        if B.U is not None:
+            x = np.matmul(x, B.Uh.T)
+        elif B.perm is not None:
+            x = x[..., B.perm]
+        s = self.scalar - z
+        if not P.cplx:
+            s = float(np.real(s))
+        y = self._back(P, -x, s, 0)
+        if A.U is not None:
+            y = np.matmul(A.U, y)
+        elif A.perm is not None:
+            y = y[..., A.perm, :]
+        if B.U is not None:
+            y = np.matmul(y, B.U.T)
+        elif B.perm is not None:
+            y = y[..., B.perm]
+        for ax, (e, _T) in enumerate(P.lead):
+            y = e.from_basis(y, ax)
+        return np.ascontiguousarray(y).reshape(self.shape)
 
     def apply_M(self, y):
         """``(⊕ a_e) y`` in the original basis."""
-        if self.nontriv and self.size <= DENSE_SOLVE_MAX:
-            M = self._dense_ops()[3]
-            return (M @ np.ravel(y)).reshape(self.shape)
+        g = self._group_M() if self.nontriv else False
+        if g:
+            A, BT, na, nb = g
+            Y = np.reshape(y, (na, nb))
+            out = A @ Y if BT is None else A @ Y + Y @ BT
+            if self.scalar != 0:
+                out = out + self.scalar * Y
+            return out.reshape(self.shape)
         out = self.scalar * y if self.scalar != 0 else np.zeros_like(y)
         for ax, e in self.nontriv:
             out = out + _mode(y, e.a, ax)
@@ -1225,47 +1470,25 @@ class _SolveData:
         """``|⊕ a_e| |y|`` (entrywise magnitudes): the size of the terms
         that ``apply_M`` sums, per entry (the scale of its round-off)."""
         ay = np.abs(ay)
-        if self.nontriv and self.size <= DENSE_SOLVE_MAX:
-            M = self._dense_ops()[3]
-            return (np.abs(M) @ np.ravel(ay)).reshape(self.shape)
         out = abs(self.scalar) * ay
         for ax, e in self.nontriv:
             out = out + _mode(ay, np.abs(e.a), ax)
         return out
 
     def _solve_once(self, r):
-        if self.nontriv and self.size <= DENSE_SOLVE_MAX:
-            U, Uh, T, _M = self._dense_ops()
-            rt = Uh @ np.ravel(r)
-            y = U @ sl.solve_triangular(T, -rt, lower=False,
-                                        check_finite=False)
-            y = y.reshape(self.shape)
-            if self.is_real and np.iscomplexobj(y):
-                y = y.real
-            return y
-        rt = r
-        for ax, e in self.nontriv:
-            rt = e.to_basis(rt, ax)
-        y = -rt / self.lam
-        for _ in range(self.sweeps - 1):
-            acc = -rt
-            for ax, e in self.nontriv:
-                acc = acc - _mode(y, e.Nup, ax)
-            y = acc / self.lam
-        for ax, e in self.nontriv:
-            y = e.from_basis(y, ax)
+        if not self.nontriv:
+            y = -r / self.lam
+        else:
+            y = self._solve_struct(r, 0.0)
         if self.is_real and np.iscomplexobj(y):
             y = y.real
         return y
 
     def solve_shifted(self, r, z):
         """``y`` with ``(⊕ a_e − z I) y = −r`` for a complex shift ``z``
-        (C0 output: resolvents of blocks beyond the dense forms).  The same
-        two paths as :meth:`solve_neg` with the diagonal shifted: the dense
-        back substitution with ``T − z I``, or the per-edge triangular sweeps
-        (exact: the off-diagonal part is nilpotent) with ``λ − z``; Schur
-        patterns refined as there.  No counters (the run's census is not
-        touched)."""
+        (C0 output: resolvents of blocks beyond the dense forms).  The
+        structured solve of :meth:`solve_neg` with the shift on the
+        diagonal; Schur patterns refined as there.  No counters (the run's census is not touched)."""
         z = complex(z)
         r = np.asarray(r, dtype=complex)
         y = self._solve_shifted_once(r, z)
@@ -1278,36 +1501,18 @@ class _SolveData:
         return y
 
     def _solve_shifted_once(self, r, z):
-        if self.nontriv and self.size <= DENSE_SOLVE_MAX:
-            U, Uh, T, _M = self._dense_ops()
-            y = U @ sl.solve_triangular(T - z * np.eye(T.shape[0]),
-                                        -(Uh @ np.ravel(r)), lower=False,
-                                        check_finite=False)
-            return y.reshape(self.shape)
-        rt = r
-        for ax, e in self.nontriv:
-            rt = e.to_basis(rt, ax)
-        lam = self.lam - z
-        if np.any(lam == 0):
+        if np.any(self.lam == z):
             raise ZeroDivisionError(f'the shift z = {z} is an eigenvalue of '
                                     f'the pattern (singular resolvent)')
-        y = -rt / lam
-        for _ in range(self.sweeps - 1):
-            acc = -rt
-            for ax, e in self.nontriv:
-                acc = acc - _mode(y, e.Nup, ax)
-            y = acc / lam
-        for ax, e in self.nontriv:
-            y = e.from_basis(y, ax)
-        return y
+        if not self.nontriv:
+            return -r / (self.lam - z)
+        return self._solve_struct(r, z)
 
     def solve_neg(self, r, want_residual=False):
         """``y`` with ``(⊕ a_e) y = -r``, i.e. ``y = (-M)^{-1} r``.  With
-        ``want_residual``: ``(y, rho)``, ``rho`` the componentwise relative
-        residual ``max_i |r + M y|_i / (|M| |y| + |r|)_i`` of the returned
-        ``y`` (G6's estimate; unit free: a normwise ``|r + M y| / |r|``
-        compared entries of different powers of the time unit and grew
-        linearly with it)."""
+        ``want_residual``: ``(y, rho)``, ``rho`` the normwise relative
+        residual ``|r + M y|_inf / |r|_inf`` of the returned ``y`` (G6's
+        estimate)."""
         _count('ss_resolvent_solves')
         y = self._solve_once(r)
         if not self.unitary or REFINE_STEPS <= 0:
