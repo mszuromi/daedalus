@@ -55,8 +55,11 @@ def _model(key):
 
 def _run(key, k, ell, ext_field='dx', model=None, **kw):
     """``compute_cumulants`` -> dict of arrays (per-ell totals, per-diagram
-    values at fixed points) and the Phase J counters."""
+    values at fixed points) and the Phase J counters.  Every diagram is
+    typed (``prune_zero_vertices=False``): the per-diagram slots are those
+    of the frozen values, the exactly-zero diagrams included."""
     FI._reset_runtime_counters()
+    kw.setdefault('prune_zero_vertices', False)
     ext = [(ext_field, 1)] * k
     with contextlib.redirect_stdout(io.StringIO()):
         res = AC.compute_cumulants(
@@ -85,14 +88,17 @@ def _run(key, k, ell, ext_field='dx', model=None, **kw):
 @contextlib.contextmanager
 def _no_early_drop():
     """Phase J sees every diagram, the exactly-zero ones included (the
-    early drop before classification, ``FI.saddle_zero_filter``, is off), so
+    early drop before classification, ``FI.saddle_zero_filter``, and the
+    zero vertex types before the typing, ``FI.zero_vertex_types``, are off), so
     the zero-prefactor exit is what takes them."""
-    orig = FI.saddle_zero_filter
+    orig = FI.saddle_zero_filter, FI.zero_vertex_types
     FI.saddle_zero_filter = lambda *a, **k: None
+    # nor are the zero vertex types left out before the typing
+    FI.zero_vertex_types = lambda *a, **k: []
     try:
         yield
     finally:
-        FI.saddle_zero_filter = orig
+        FI.saddle_zero_filter, FI.zero_vertex_types = orig
 
 
 def _same(a, b):

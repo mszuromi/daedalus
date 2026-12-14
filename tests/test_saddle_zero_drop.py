@@ -12,7 +12,10 @@ per-diagram record is the one without the early drop, bit for bit.
 
 The early drop is switched off here by replacing ``saddle_zero_filter`` with
 a function returning ``None`` (the run then classifies every diagram and the
-zero exit takes them, as before).
+zero exit takes them, as before).  Every run here passes
+``prune_zero_vertices=False``, so the typing builds the zero diagrams and
+this filter is what leaves them out (``tests/test_zero_vertex_typing.py``
+covers the runs that never build them).
 """
 from __future__ import annotations
 
@@ -73,7 +76,8 @@ def _run(model, max_ell, drop=True, monkeypatch=None):
         with contextlib.redirect_stdout(io.StringIO()):
             res = AC.compute_cumulants(
                 model, k=2, max_ell=max_ell, external_fields=[('dx', 1)] * 2,
-                tau_grid=_TAU, use_cache=True, parallel=False, verbose=False)
+                tau_grid=_TAU, use_cache=True, parallel=False, verbose=False,
+                prune_zero_vertices=False)
     finally:
         if not drop:
             monkeypatch.undo()
@@ -189,7 +193,8 @@ def _run_kw(model, drop, monkeypatch, **kw):
         with contextlib.redirect_stdout(io.StringIO()):
             return AC.compute_cumulants(
                 model, k=2, max_ell=1, tau_grid=_TAU, use_cache=True,
-                parallel=False, verbose=False, **kw)
+                parallel=False, verbose=False, prune_zero_vertices=False,
+                **kw)
     finally:
         if not drop:
             monkeypatch.undo()

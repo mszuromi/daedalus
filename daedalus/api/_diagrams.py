@@ -74,6 +74,24 @@ def _model_cache_dir(model, taylor_order, cache_dir_root):
     return f'{cache_dir_root}/{prop_tag}'
 
 
+def excluded_types_digest(types, entries=(), resp_idx=None, phys_idx=None):
+    """12 hex digits of the sorted text signatures of ``types``
+    (``final_integral.type_signature``) and of the propagator ``entries``
+    ``(phys, resp)`` (by their field names when the index maps are given):
+    the cache-name key of a typing that leaves those out.  Stable across
+    processes and list orders."""
+    import hashlib
+    from daedalus.engine.integration.time_domain.final_integral import (
+        type_signature)
+    phys_name = {v: k for k, v in (phys_idx or {}).items()}
+    resp_name = {v: k for k, v in (resp_idx or {}).items()}
+    lines = [type_signature(t) for t in types]
+    lines += [f'G[{phys_name.get(p, p)!r},{resp_name.get(r, r)!r}]'
+              for p, r in entries]
+    text = '\n'.join(sorted(lines))
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
 def enumeration_procs(parallel, n_workers):
     """Worker processes of a streamed prediagram enumeration (a cache miss of
     an unshipped cell): ``n_workers`` when ``parallel`` and it was given,
@@ -104,6 +122,8 @@ def enumerate_unique_diagrams(
     parallel: bool = False,
     n_workers: int | None = None,
     verbose: bool = True,
+    exclude_types=(),
+    exclude_entries=(),
 ):
     """
     Enumerate deduplicated typed causal diagrams for ``ell = 0 ... max_ell``.
@@ -159,6 +179,24 @@ def enumerate_unique_diagrams(
         process count of a streamed prediagram enumeration (a cache miss;
         :func:`enumeration_procs`).
     verbose : bool
+    exclude_types : sequence of vertex / source types, default ()
+        Types (members of ``vtypes`` / ``stypes``, by identity) the typing
+        never assigns: the diagrams returned are exactly those of the full
+        enumeration that use none of them, in the same order, with the same
+        class representatives and multiplicities (a typed diagram is one
+        type per vertex, the type assignment walks each candidate list in
+        order, and isomorphic diagrams use the same types).  The compute
+        path passes the types that are structurally 0 at the run's values
+        (``final_integral.zero_vertex_types``).  Such a run has its own
+        cache file (the stage name ends in ``_zx`` and a digest of the
+        excluded types' signatures, ``final_integral.type_signature``); an
+        empty list keeps the name of the full enumeration.
+    exclude_entries : sequence of (phys, resp), default ()
+        Propagator entries no edge is typed with (on top of the literal
+        zeros of ``G_ft``): the diagrams with such an edge are left out the
+        same way.  The compute path passes the entries that are exactly 0
+        at the run's values (``final_integral.zero_propagator_entries``);
+        they join the ``_zx`` digest, by field name.
 
     Returns
     -------
@@ -220,6 +258,12 @@ def enumerate_unique_diagrams(
     # list has a ``ConvVertexType``.  Every other model keeps its name.
     if any(isinstance(vt, ConvVertexType) for vt in vtypes):
         stage_name += '_convleg'
+    if exclude_types or exclude_entries:
+        stage_name += '_zx' + excluded_types_digest(
+            exclude_types, exclude_entries, resp_idx, phys_idx)
+        _out = {id(t) for t in exclude_types}
+        vtypes = [t for t in vtypes if id(t) not in _out]
+        stypes = [t for t in stypes if id(t) not in _out]
 
     unique_by_ell: dict[int, list] = {}
     multiplicity_by_ell: dict[int, list] = {}
@@ -270,6 +314,7 @@ def enumerate_unique_diagrams(
             G_ft=G_ft,
             resp_index=resp_idx, phys_index=phys_idx,
             parallel=parallel, n_workers=n_workers,
+            zero_entries=exclude_entries,
         )
         causal, n_disc, _ = filter_causal(typed)
         unique, multiplicities = deduplicate_with_multiplicities(causal)

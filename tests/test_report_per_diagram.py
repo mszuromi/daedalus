@@ -36,7 +36,10 @@ def _ou_quartic_result(max_ell=1):
     return compute_cumulants(mod.build(), k=2, max_ell=max_ell,
                              external_fields=[('dx', 1)] * 2,
                              tau_grid=_TAUS, use_cache=False,
-                             parallel=False, verbose=False)
+                             parallel=False, verbose=False,
+                             # every diagram typed (the 5 records, the
+                             # zero ones included): the pages of each
+                             prune_zero_vertices=False)
 
 
 def _curves_by_signature(result):

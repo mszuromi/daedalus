@@ -60,10 +60,11 @@ def _default_engine(monkeypatch):
     monkeypatch.delenv(SS.ENGINE_ENV, raising=False)
 
 
-def _cc(model, k, ell, ext, params=None, taus=(0.0,)):
+def _cc(model, k, ell, ext, params=None, taus=(0.0,), **kw):
     return compute_cumulants(model, k=k, max_ell=ell, external_fields=ext,
                              parameters=params, tau_grid=list(taus),
-                             parallel=False, verbose=False, use_cache=False)
+                             parallel=False, verbose=False, use_cache=False,
+                             **kw)
 
 
 def _sr_equal(a, b):
@@ -110,7 +111,8 @@ def test_ou_quartic_one_and_two_loops_equal_boltzmann(ouq_model):
 
 def test_ou_quartic_saddle_modes(ouq_model):
     ext = [('dx', 1)] * 2
-    res = _cc(ouq_model, 2, 1, ext)
+    # every diagram (the saddle is 0, and saddle='symbol' keeps it a symbol)
+    res = _cc(ouq_model, 2, 1, ext, prune_zero_vertices=False)
     num = SL.symbolic_cumulant(ouq_model, 2, 1, external_fields=ext,
                                result=res)
     sym = SL.symbolic_cumulant(ouq_model, 2, 1, external_fields=ext,
