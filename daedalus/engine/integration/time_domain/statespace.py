@@ -1697,81 +1697,72 @@ def _taylor_action(apply_A, mu, dnorms, x, t, min_terms=0):
     return F
 
 
-def _taylor_action_cols(A, mu, dn, X, ts, min_terms=0, params=None):
-    """The columns ``exp(t_c (A + mu I)) X[:, c]`` of a dense ``A``, each as
-    ``_taylor_action`` computes it (its own ``(m, s)``, terms and stopping
-    test); the columns with the same step count ``s`` advance together, one
-    matrix product per term (it rounds within a few ulp of the
-    matrix-vector product; a column alone takes the matrix-vector one, the
-    same bits).  Returns ``(columns, steps)``: the steps each column added
-    to the error estimate.  ``params``: the columns' ``_taylor_params``
-    when the caller has them."""
-    B = X.shape[1]
-    out = [None] * B
-    steps = [0] * B
-    groups = {}
-    for c in range(B):
-        m, s = (params[c] if params is not None
-                else _taylor_params(dn, ts[c]))
-        if m == 0:
-            x = np.ascontiguousarray(X[:, c])
-            out[c] = x * np.exp(ts[c] * mu) if mu != 0 else x.copy()
-            continue
-        groups.setdefault(s, []).append((c, m))
-    for s, cm in groups.items():
-        if len(cm) == 1:
-            c = cm[0][0]
-            out[c] = _taylor_action(lambda y: A @ y, mu, dn,
-                                    np.ascontiguousarray(X[:, c]), ts[c],
-                                    min_terms)
-            steps[c] = s
-            continue
-        mt = 0 if s > 1 else min_terms
-        cols = [c for c, _m in cm]
-        ms_ = np.array([max(m, mt) for _c, m in cm])
-        tcols = [ts[c] for c in cols]
-        tarr = np.array(tcols, dtype=float)
-        for c in cols:
-            _count('ss_segments_taylor')
-            steps[c] = s
-        F = X[:, cols]
+def _taylor_action_stack(segs, s, dtype):
+    """``_taylor_action`` of columns of several dense segments that share
+    the step count ``s``: ``segs`` = ``[(A, mu, min_terms, [(x, t, m)])]``
+    (``A`` trace shifted by ``mu``; ``m`` the column's ``_taylor_params``
+    order).  The segments are stacked (zero padded) and each term is one
+    batched product over all of them; every column keeps its own ``m``,
+    scaling ``t / (s j)``, ``e^{t mu / s}`` and stopping test, so it rounds
+    within a few ulp of ``_taylor_action`` (the products differ, the padding
+    adds exact zeros).  Returns the columns in order."""
+    nseg = len(segs)
+    Dm = max(A.shape[0] for (A, _mu, _mt, _c) in segs)
+    cm = max(len(c) for (_A, _mu, _mt, c) in segs)
+    dt = np.result_type(dtype, *[A.dtype for (A, _mu, _mt, _c) in segs])
+    A3 = np.zeros((nseg, Dm, Dm), dtype=dt)
+    F = np.zeros((nseg, Dm, cm), dtype=dt)
+    T = np.zeros((nseg, cm))
+    M = np.zeros((nseg, cm), dtype=np.intp)       # 0: a padding column
+    MT = np.zeros((nseg, 1), dtype=np.intp)
+    etas = []
+    for q, (A, mu, mt, cols) in enumerate(segs):
+        D = A.shape[0]
+        A3[q, :D, :D] = A
+        mt_ = 0 if s > 1 else mt
+        MT[q, 0] = mt_
+        row = []
+        for c, (x, t, m) in enumerate(cols):
+            F[q, :D, c] = x
+            T[q, c] = t
+            M[q, c] = max(m, mt_)
+            row.append(np.exp(t * mu / s))
+        row += [1.0] * (cm - len(cols))
+        etas.append(row)
+    eta = np.array(etas)
+    if eta.dtype != F.dtype and np.iscomplexobj(eta):
+        F = F.astype(eta.dtype)
+        A3 = A3.astype(eta.dtype)
+    nmv = 0
+    for _q in range(nseg):
+        _count('ss_segments_taylor', len(segs[_q][3]))
+    valid = M > 0
+    b = F
+    for _ in range(s):
+        c1 = np.abs(b).max(axis=1)
+        act = valid.copy()
+        j = 0
+        while act.any():
+            j += 1
+            bb = np.matmul(A3, b) * (T / (s * j))[:, None, :]
+            nmv += int(act.sum())
+            a3 = act[:, None, :]
+            b = np.where(a3, bb, b)
+            F = np.where(a3, F + bb, F)
+            c2 = np.abs(bb).max(axis=1)
+            stop = (c1 + c2 <= _TOL * np.abs(F).max(axis=1)) & (j >= MT)
+            stop |= j >= M
+            c1 = np.where(act, c2, c1)
+            act &= ~stop
+        F = F * eta[:, None, :]
         b = F
-        etas = np.array([np.exp(t * mu / s) for t in tcols])
-        nmv = 0
-        for _ in range(s):
-            c1 = np.abs(b).max(axis=0)
-            act = np.arange(len(cols))
-            j = 0
-            while act.size:
-                j += 1
-                sc = tarr[act] / (s * j)        # = t / (s j) per column
-                if act.size == 1:
-                    bb = (A @ np.ascontiguousarray(b[:, act[0]])) * sc[0]
-                    bb = bb[:, None]
-                else:
-                    bb = (A @ b[:, act]) * sc
-                nmv += act.size
-                if bb.dtype != b.dtype:
-                    b = b.astype(bb.dtype)
-                    F = F.astype(bb.dtype)
-                elif b is F:
-                    b = b.copy()
-                b[:, act] = bb
-                c2 = np.abs(bb).max(axis=0)
-                Fa = F[:, act] + bb
-                F[:, act] = Fa
-                stop = (c1[act] + c2 <= _TOL * np.abs(Fa).max(axis=0))
-                if j < mt:
-                    stop[:] = False
-                stop |= j >= ms_[act]
-                c1[act] = c2
-                act = act[~stop]
-            F = F * etas
-            b = F
-        _count('ss_taylor_matvecs', nmv)
-        for q, c in enumerate(cols):
-            out[c] = F[:, q]
-    return out, steps
+    _count('ss_taylor_matvecs', nmv)
+    out = []
+    for q, (A, _mu, _mt, cols) in enumerate(segs):
+        D = A.shape[0]
+        for c in range(len(cols)):
+            out.append(np.ascontiguousarray(F[q, :D, c]))
+    return out
 
 
 #: largest ``A`` whose ``||A^2||_1`` is formed exactly (n^3 flops, a few seconds
@@ -2380,52 +2371,6 @@ class _Segment:
                 f'{s_:,} Taylor steps for length {L:g}) is beyond its accurate '
                 f'range')
         return _taylor_action(apply_A, mu, dn, v, L, self.min_terms)
-
-    def action_cols(self, V, Ls, dtype):
-        """``action`` of each column ``V[:, c]`` over ``Ls[c]`` (``L == 0``:
-        unchanged): the columns on the dense trace-shifted Taylor route
-        advance together (``_taylor_action_cols``), the others (stiff, or a
-        matrix-free segment) one by one.  Returns ``(columns, steps)``."""
-        B = V.shape[1]
-        out = [None] * B
-        steps = [0] * B
-        one = []
-        dense = []
-        params = []
-        if self.D <= OP_DENSE_MAX and self.D:
-            G, A, mu, dn = self.dense(dtype)
-            unitary = self.unitary
-            lim = (TAYLOR_S_MAX_SCHUR if unitary else
-                   TAYLOR_S_MAX_GRADED if self.graded() else TAYLOR_S_MAX)
-        for c, L in enumerate(Ls):
-            if L == 0.0 or self.D == 0:
-                out[c] = V[:, c]
-                continue
-            if self.D <= OP_DENSE_MAX:
-                m_, s_ = _taylor_params(dn, L)
-                if not ((s_ > lim and self.D <= TRI_DENSE_MAX)
-                        or s_ > TAYLOR_S_HARD):
-                    dense.append(c)
-                    params.append((m_, s_))
-                    continue
-            one.append(c)
-        if dense:
-            ys, st = _taylor_action_cols(A, mu, dn, V[:, dense],
-                                         [Ls[c] for c in dense],
-                                         self.min_terms, params)
-            for q, c in enumerate(dense):
-                out[c] = ys[q]
-                steps[c] = st[q]
-        for c in one:
-            prev = getattr(_EST, 'steps', None)
-            _EST.steps = 0
-            try:
-                out[c] = self.action(np.ascontiguousarray(V[:, c]), Ls[c],
-                                     dtype)
-                steps[c] = _EST.steps
-            finally:
-                _EST.steps = prev
-        return out, steps
 
 
 def _kron_sum_dense(ents, dtype, attr='a'):
@@ -3494,7 +3439,7 @@ class SubsetSS:
         together: a state reached by the same events over the same lengths
         is computed once, an event fires every state it serves at once
         (elementwise: the same bits) and the segment actions of one segment
-        advance together (``_Segment.action_cols``: within a few ulp of one
+        advance together (``_taylor_action_stack``: within a few ulp of one
         by one).  A point the route refuses late gets a ``_Refused`` value
         (every point is redone by ``evaluate`` when a shared step is
         refused)."""
@@ -3605,27 +3550,71 @@ class SubsetSS:
                 if k2 not in kids:
                     kids[k2] = (k1, L)
                 cur[i] = k2
-            for seg, kids in by_seg.items():
-                keys = list(kids)
-                if len(keys) == 1:
-                    k1, L = kids[keys[0]]
-                    v, st = nodes[k1]
-                    if not (L == 0.0 or seg.D == 0):
-                        _EST.steps = 0
-                        try:
-                            v = seg.action(v, L, dt)
-                            st = st + _EST.steps
-                        finally:
-                            _EST.steps = None
-                    nodes[keys[0]] = (v, st)
-                    continue
-                V = np.column_stack([nodes[kids[k][0]][0] for k in keys])
-                ys, sts = seg.action_cols(V, [kids[k][1] for k in keys], dt)
-                for c, k in enumerate(keys):
-                    nodes[k] = (np.ascontiguousarray(ys[c]),
-                                nodes[kids[k][0]][1] + sts[c])
+            self._segment_actions(by_seg, nodes, dt)
             live = nxt
             d += 1
+
+    @staticmethod
+    def _segment_actions(by_seg, nodes, dt):
+        """The segment actions of one level of ``_run_perms``: ``by_seg``
+        = ``{segment: {new key: (state key, length)}}``.  A column on its
+        segment's dense trace-shifted Taylor route joins the columns with
+        the same step count ``s`` of every segment of the level (one stacked
+        product per term, ``_taylor_action_stack``); a column alone takes
+        ``_taylor_action`` (the same bits as ``action``), a stiff or
+        matrix-free one ``action``."""
+        groups = {}                     # s -> {seg: (A, mu, dn, cols)}
+        for seg, kids in by_seg.items():
+            dense = None
+            for key, (k1, L) in kids.items():
+                v, st = nodes[k1]
+                if L == 0.0 or seg.D == 0:
+                    nodes[key] = (v, st)
+                    continue
+                if seg.D <= OP_DENSE_MAX:
+                    if dense is None:
+                        G, A, mu, dn = seg.dense(dt)
+                        lim = (TAYLOR_S_MAX_SCHUR if seg.unitary else
+                               TAYLOR_S_MAX_GRADED if seg.graded()
+                               else TAYLOR_S_MAX)
+                        dense = (A, mu, dn, lim)
+                    A, mu, dn, lim = dense
+                    m, s = _taylor_params(dn, L)
+                    if not ((s > lim and seg.D <= TRI_DENSE_MAX)
+                            or s > TAYLOR_S_HARD):
+                        if m == 0:
+                            nodes[key] = (v * np.exp(L * mu) if mu != 0
+                                          else v.copy(), st)
+                            continue
+                        rec = groups.setdefault(s, {}).get(seg)
+                        if rec is None:
+                            rec = groups[s][seg] = (A, mu, dn, [])
+                        rec[3].append((key, v, L, m, st))
+                        continue
+                _EST.steps = 0
+                try:
+                    out = seg.action(v, L, dt)
+                    nodes[key] = (out, st + _EST.steps)
+                finally:
+                    _EST.steps = None
+        for s, segs in groups.items():
+            ncol = sum(len(r[3]) for r in segs.values())
+            if ncol == 1:
+                (seg, (A, mu, dn, cols)), = segs.items()
+                key, v, L, _m, st = cols[0]
+                out = _taylor_action(lambda y, A=A: A @ y, mu, dn, v, L,
+                                     seg.min_terms)
+                nodes[key] = (out, st + s)
+                continue
+            ys = _taylor_action_stack(
+                [(A, mu, seg.min_terms, [(v, L, m) for (_k, v, L, m, _st)
+                                         in cols])
+                 for seg, (A, mu, dn, cols) in segs.items()], s, dt)
+            q = 0
+            for seg, (A, mu, dn, cols) in segs.items():
+                for (key, _v, _L, _m, st) in cols:
+                    nodes[key] = (ys[q], st + s)
+                    q += 1
 
     def evaluate_many(self, points, t_min=float('-inf'), errors=None):
         """Values (without prefactor) at many ``(free_vals, tie_ctx)``
