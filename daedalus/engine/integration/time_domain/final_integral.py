@@ -12097,7 +12097,7 @@ def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
     one segment at a time, each checked before it is built);
     ``ss_program_bytes``: the compiled per-ordering programs, in ``bytes``:
     their sum, at most ``ss_program_cap`` (the program cache's cap: a run
-    holds no more), plus the largest diagram's (``ss_program_max_bytes``:
+    holds no more) plus the largest diagram's (``ss_program_max_bytes``:
     compiled over the cap before it is dropped); ``tuples`` counts the
     diagrams charged their pole tuples."""
     if prune is None:
@@ -12241,8 +12241,8 @@ def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
         # the transient term (one segment system at a time) is reported, not
         # added: it is not held across subsets, and each segment is checked
         # against the budget before it is built (``_check_transient``)
-        prog = (min(ss_prog, ss_program_cap) + ss_prog_max
-                if ss_program_cap is not None and ss_prog else ss_prog)
+        prog = (min(ss_prog, ss_program_cap + ss_prog_max)
+                if ss_program_cap is not None else ss_prog)
         out.update(ss_diagrams=ss_n, ss_bytes=ss_stat,
                    ss_transient_bytes=ss_trans,
                    ss_program_bytes=prog, ss_program_max_bytes=ss_prog_max,

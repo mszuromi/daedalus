@@ -8,6 +8,7 @@ import gc
 import importlib.util
 import os
 import sys
+import threading
 
 import numpy as np
 import pytest
@@ -171,3 +172,44 @@ def test_prepass_charges_the_programs():
                              tau_grid=np.array([0.0, 0.5]), use_cache=False,
                              parallel=False, verbose=False)['phase_j_memory']
     assert est2.get('ss_program_bytes', 0) == 0
+
+
+def test_prepass_program_charge_is_the_sum_up_to_the_cap(monkeypatch):
+    """Under the cap the charge is the sum; over it, the cap plus the
+    largest diagram's (compiled over the cap before it is dropped)."""
+    calls = [0]
+
+    def fake(*a, **kw):
+        calls[0] += 1
+        return (0, 0, 1000)
+    monkeypatch.setattr(SS, 'diagram_estimate', fake)
+    pts = [[0.0, 0.3, 0.6]]
+    est = _run(cubic(), 3, [('dx', 1)] * 3, pts)['phase_j_memory']
+    n = calls[0]
+    assert n >= 3
+    assert est['ss_program_bytes'] == 1000 * n
+    assert est['ss_program_max_bytes'] == 1000
+    monkeypatch.setattr(SS, 'PROGRAM_CACHE_BYTES', 1500)
+    est = _run(cubic(), 3, [('dx', 1)] * 3, pts)['phase_j_memory']
+    assert est['ss_program_bytes'] == 1500 + 1000
+
+
+def test_freed_subsets_settle_without_taking_the_cache_lock():
+    """Regression: a subset freed by the cyclic GC settled its program
+    bytes from a weakref callback that took ``_PROG_LOCK``; a collection
+    that starts while the lock is held (any allocation under it) hung."""
+    pts = [[0.0, 0.3, 0.6]]
+    res = _run(cubic(), 3, [('dx', 1)] * 3, pts)
+    _vals(res, pts)
+    assert SS.program_cache_bytes() > 0
+    res['_cycle'] = res                 # its subsets: freed by the GC only
+    del res
+    done = threading.Event()
+
+    def collect():
+        with SS._PROG_LOCK:
+            gc.collect()
+        done.set()
+    threading.Thread(target=collect, daemon=True).start()
+    assert done.wait(30), 'gc under _PROG_LOCK did not return'
+    assert SS.program_cache_bytes() == 0

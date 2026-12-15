@@ -28,7 +28,7 @@ second call in the same process doubled the peak.
   on a cyclic pass over the diagrams, this keeps the subsets compiled first for the next point.
   `statespace.release_programs()` drops them all.
 - **Memory pre-pass.** At k >= 3 the pre-pass now charges the compiled programs: `PROGRAM_BYTES_PER_DOWNSET` x k
-  per downset of each subset's DAG (an exact count), summed, at most the cap, plus the largest diagram's.
+  per downset of each subset's DAG (an exact count), summed, at most the cap plus the largest diagram's.
   `result['phase_j_memory']` reports them as `ss_program_bytes` and `ss_program_max_bytes`. Evaluate-and-discard's
   held bytes include the largest diagram's programs.
 

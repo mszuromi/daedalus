@@ -222,7 +222,7 @@ is charged against ``PHASE_J_MEM_BUDGET_GB`` through the Phase J memory pre-pass
 checked the same way (its working set alone) when it is first built, at the
 first evaluation that needs it.  At k >= 3 the pre-pass also charges the
 compiled programs (``diagram_estimate``): their estimated sum, at most
-``PROGRAM_CACHE_BYTES``, plus the largest diagram's.  Not charged: the
+``PROGRAM_CACHE_BYTES`` plus the largest diagram's.  Not charged: the
 module's caches that outlive a run (dense segment generators and Kronecker
 sums, one LRU capped at ``DENSE_CACHE_BYTES``; the last ``_REAL_CACHE_MAX``
 realizations) and
@@ -238,7 +238,7 @@ import math
 import os
 import threading
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 import numpy as np
 import scipy.linalg as sl
@@ -2443,7 +2443,6 @@ class _Fire:
 
 
 _SUBSET_SERIAL = itertools.count()
-_SEG_SERIAL = itertools.count()
 #: the orders of the external times met so far, interned (every subset's
 #: programs are keyed by them: one tuple each, not one per subset)
 _PATTERNS = {}
@@ -2721,8 +2720,11 @@ class _ProgCache:
         # each segment's / event's program step, one tuple shared by the
         # programs (kept here: a step on its object would be a cycle)
         self.steps = {}
+        # freed: the serial is queued (a callback may run inside the cyclic
+        # GC, on any allocation, even one made under ``_PROG_LOCK``: it
+        # takes no lock); ``_prog_drain`` settles it
         self.wref = weakref.ref(sub, lambda _r, s_=sub.serial:
-                                _prog_forget(s_))
+                                _PROG_DEAD.append(s_))
         self.over = False
 
 
@@ -2738,11 +2740,21 @@ class _ProgCache:
 _PROG_LOCK = threading.Lock()
 _PROG_LRU = OrderedDict()           # subset serial -> [weakref, bytes]
 _PROG_BYTES = [0]
+_PROG_DEAD = deque()                # serials of freed subsets, not settled
+
+
+def _prog_drain():
+    """Settle the freed subsets' bytes (call with ``_PROG_LOCK`` held)."""
+    while _PROG_DEAD:
+        rec = _PROG_LRU.pop(_PROG_DEAD.popleft(), None)
+        if rec is not None:
+            _PROG_BYTES[0] -= rec[1]
 
 
 def _prog_forget(serial):
-    """A subset was freed: drop its bytes from the total."""
+    """A subset dropped its programs: drop its bytes from the total."""
     with _PROG_LOCK:
+        _prog_drain()
         rec = _PROG_LRU.pop(serial, None)
         if rec is not None:
             _PROG_BYTES[0] -= rec[1]
@@ -2756,6 +2768,7 @@ def _prog_charge(sub, nbytes):
     the next point reuses them (an LRU would drop every one of them on such
     a cyclic pass), and what is held stays near the cap."""
     with _PROG_LOCK:
+        _prog_drain()
         rec = _PROG_LRU.get(sub.serial)
         if rec is None:
             rec = _PROG_LRU[sub.serial] = [sub._pc.wref, 0]
@@ -2768,6 +2781,7 @@ def release_programs():
     """Drop every subset's compiled programs (they are rebuilt at the next
     evaluation)."""
     with _PROG_LOCK:
+        _prog_drain()
         recs = list(_PROG_LRU.items())
     for serial, rec in recs:
         sub = rec[0]()
@@ -2780,6 +2794,7 @@ def release_programs():
 def program_cache_bytes():
     """The compiled programs' bytes currently kept (estimate)."""
     with _PROG_LOCK:
+        _prog_drain()
         return _PROG_BYTES[0]
 
 
@@ -2918,10 +2933,12 @@ class SubsetSS:
         if not self._lock.acquire(blocking=block):
             return False
         try:
+            # under the subset's lock: a recompile in another thread charges
+            # only after this (no bytes of a new cache are forgotten)
             self._pc = None
+            _prog_forget(self.serial)
         finally:
             self._lock.release()
-        _prog_forget(self.serial)
         return True
 
     def __getstate__(self):
@@ -3260,7 +3277,13 @@ class SubsetSS:
             self.edge_ops[k_].n - 1
             for k_, (t, h, _e, _i) in enumerate(self.edges)
             if (t[0] == 'v' and t[1] in pl) or (h[0] == 'v' and h[1] in pl))
-        return _Segment(geo, blocks, acts, tspec, next(_SEG_SERIAL), depth,
+        # the dense-generator cache's key: the subset and the segment's
+        # content (slots passed, blocks as vertex bitmasks), the same when
+        # the programs are dropped and rebuilt (``_release_if_over``)
+        key = (self.serial,
+               -1 if passed is None else sum(1 << s_ for s_ in passed),
+               tuple(sum(1 << v for v in I) for I in blocks))
+        return _Segment(geo, blocks, acts, tspec, key, depth,
                         scalar=self.scalar)
 
     # ── evaluation ────────────────────────────────────────────────────
@@ -3350,17 +3373,18 @@ class SubsetSS:
         """The stationary states of a scalar subset stacked in
         ``_stat_downsets`` order (a state the sweep left out, exactly 0:
         0)."""
-        pc = self._progs()
-        v = pc.statv
-        if v is None:
-            x = self.stationary()
-            v = np.zeros(len(self._stat_downsets), dtype=self.model.dtype)
-            for i, J in enumerate(self._stat_downsets):
-                xJ = x.get(J)
-                if xJ is not None:
-                    v[i] = xJ.reshape(-1)[0]
-            pc.statv = v
-        return v
+        with self._lock:
+            pc = self._progs()
+            v = pc.statv
+            if v is None:
+                x = self.stationary()
+                v = np.zeros(len(self._stat_downsets), dtype=self.model.dtype)
+                for i, J in enumerate(self._stat_downsets):
+                    xJ = x.get(J)
+                    if xJ is not None:
+                        v[i] = xJ.reshape(-1)[0]
+                pc.statv = v
+            return v
 
     def _run_vec(self, prog, gv, finite, t_min, upto=None):
         """``_run`` of a scalar subset on stacked vectors (the events'
@@ -4778,8 +4802,9 @@ def diagram_estimate(typed_diagram, propagator_data, num_params, has_delta,
     permutations), the compiled per-ordering programs of each subset
     (``SubsetSS._program``), ``PROGRAM_BYTES_PER_DOWNSET x k`` bytes per
     downset of its DAG (measured at k = 3..5: 500-1500 bytes per downset,
-    growing with k); the run holds at most ``PROGRAM_CACHE_BYTES`` of them
-    plus one subset's (``final_integral.estimate_modesum_plans``).  At
+    growing with k); the run holds their sum, at most
+    ``PROGRAM_CACHE_BYTES`` plus one diagram's
+    (``final_integral.estimate_modesum_plans``).  At
     ``k <= 2`` a subset has at most three orderings, a few segments: not
     counted.  ``has_delta(pi, ri)``: whether the entry has a δ part (the
     pre-pass's own test).  ``None`` when the diagram is not covered."""
