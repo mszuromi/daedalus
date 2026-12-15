@@ -988,7 +988,7 @@ def _phase_j_memory_preflight(diagram_records, propagator_data, num_params,
         def ss_est(td, has_delta):
             return _ssm.diagram_estimate(td, propagator_data, num_params,
                                          has_delta, n_tau=n_tau,
-                                         n_perm=n_perm)
+                                         n_perm=n_perm, k=int(k))
     # the node runs ``_phase_j_deformed`` makes: at most ``n_nodes`` (fewer
     # for a real system, which costs a scan of every prefactor to decide;
     # done only when the bound is over budget)
@@ -1002,7 +1002,9 @@ def _phase_j_memory_preflight(diagram_records, propagator_data, num_params,
         num_params, prefactors=[r['combined_prefactor']
                                 for r in diagram_records],
         budget_bytes=None if budget is None else budget / runs,
-        **({} if ss_est is None else {'ss_estimate': ss_est}))
+        **({} if ss_est is None else {
+            'ss_estimate': ss_est,
+            'ss_program_cap': _ssm.PROGRAM_CACHE_BYTES}))
     if est is None:
         return None
     if (deform is not None and budget is not None
@@ -1033,7 +1035,8 @@ def _phase_j_memory_preflight(diagram_records, propagator_data, num_params,
     held = min(est['bytes'] + est.get('ss_transient_bytes', 0),
                est.get('max_diagram_bytes', est['bytes'])
                + est.get('delta_record_bytes', 0)
-               + est.get('ss_transient_bytes', 0))
+               + est.get('ss_transient_bytes', 0)
+               + est.get('ss_program_max_bytes', 0))
     if discard == 'auto':
         on = bool(discard_ok and runs == 1 and budget is not None
                   and est['bytes'] > budget and held <= budget)
@@ -1053,7 +1056,10 @@ def _phase_j_memory_preflight(diagram_records, propagator_data, num_params,
               + (f"; state-space route: {est['ss_diagrams']} diagrams, "
                  f"<= {est['ss_bytes'] / 1e9:.3g} GB of stationary states "
                  f"+ {est['ss_transient_bytes'] / 1e9:.3g} GB of segment "
-                 f"working set" if est.get('ss_diagrams') else '')
+                 f"working set"
+                 + (f" + {est['ss_program_bytes'] / 1e9:.3g} GB of compiled "
+                    f"per-ordering programs" if est.get('ss_program_bytes')
+                    else '') if est.get('ss_diagrams') else '')
               + (f"; budget {budget / 1e9:.3g} GB ({budget_rule})"
                  if budget is not None else f'; no budget ({budget_rule})')
               + (f"; evaluate-and-discard: one diagram at a time, <= "

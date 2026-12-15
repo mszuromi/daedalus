@@ -1849,16 +1849,16 @@ class _Segment:
         nb = len(blocks)
         if scalar:
             self._entsl = None
-            self.shapes = [(1,) * len(a) for a in acts]
+            self._shapes = None
             self.sizes = [1] * nb
             self.offs = list(range(nb))
             self.D = nb
         else:
             self._entsl = [tuple(sub.edge_ops[e] for e in act)
                            for act in acts]
-            self.shapes = [tuple(e.n for e in en) for en in self._entsl]
+            self._shapes = [tuple(e.n for e in en) for en in self._entsl]
             sizes = []
-            for sh in self.shapes:
+            for sh in self._shapes:
                 sz = 1
                 for n_ in sh:
                     sz *= n_
@@ -1874,7 +1874,8 @@ class _Segment:
         # dense generator is assembled from flat arrays (``_dense_G``)
         self.scalar = self.D == nb
         self._unitary = None
-        self._tspec = tspec         # (kI, kJ, in-edges, out-edges)
+        # the firings: (block in, block out, vertex placed), int arrays
+        self._tspec = tspec
         self._trans = None
         self.key = key
         self._sdl = None
@@ -1886,6 +1887,14 @@ class _Segment:
         # ``depth``: firings to the deepest block plus the orders at which the
         # impulses of the edges born and completed in the segment start
         self.min_terms = min(_M_MAX, depth)
+
+    @property
+    def shapes(self):
+        """Each block's state shape (its active entries' state counts)."""
+        sh = self._shapes
+        if sh is None:
+            sh = self._shapes = [(1,) * len(a) for a in self.acts]
+        return sh
 
     @property
     def ents(self):
@@ -1918,8 +1927,11 @@ class _Segment:
     def _fires(self):
         """The firings ``(kI, kJ, _Fire)``, built now (not kept)."""
         acts = self.acts
-        return [(kI, kJ, _Fire(self.sub, acts[kI], ins, outs, acts[kJ]))
-                for (kI, kJ, ins, outs) in self._tspec]
+        geo = self.sub
+        tI, tJ, tv = self._tspec
+        return [(kI, kJ, _Fire(geo, acts[kI], geo.ins[v], geo.outs[v],
+                               acts[kJ]))
+                for kI, kJ, v in zip(tI.tolist(), tJ.tolist(), tv.tolist())]
 
     @property
     def trans(self):
@@ -1934,7 +1946,7 @@ class _Segment:
         """An estimate of the segment's own bytes (the program cache's
         accounting; the dense generator lives in the dense LRU)."""
         nb = (_SEG_BYTES_BASE + _SEG_BYTES_PER_BLOCK * len(self.blocks)
-              + _SEG_BYTES_PER_FIRING * len(self._tspec)
+              + 12 * len(self._tspec[0])
               + 8 * sum(len(a) for a in self.acts))
         if self._trans is not None:
             nb += _FIRE_BYTES * len(self._trans)
@@ -2062,19 +2074,9 @@ class _Segment:
                 diag.append(x)
             if D:
                 G[np.arange(D), np.arange(D)] = diag
-            T = len(self._tspec)
-            if T:
-                vals, rows, cols = [], [], []
-                for (kI, kJ, ins, outs) in self._tspec:
-                    y = 1.0
-                    for e in ins:
-                        y = y * cv[e]
-                    for e in outs:
-                        y = y * bv[e]
-                    vals.append(y)
-                    rows.append(kJ)
-                    cols.append(kI)
-                G[rows, cols] = vals
+            tI, tJ, tv = self._tspec
+            if len(tI):
+                G[tJ, tI] = self.sub.vcoef()[tv]
             return G
         if self.scalar:
             av, cv, bv = self.sub.sval[:3]
@@ -2087,19 +2089,9 @@ class _Segment:
                 for p in range(w):
                     d = d + Ad[:, p]
                 G[np.arange(D), np.arange(D)] = d
-            T = len(self._tspec)
-            if T:
-                w = max(len(i) + len(o) for (_I, _J, i, o) in self._tspec)
-                C = np.array([[cv[e] for e in ins] + [bv[e] for e in outs]
-                              + [1.0] * (w - len(ins) - len(outs))
-                              for (_I, _J, ins, outs) in self._tspec],
-                             dtype=dtype)
-                rows = np.array([t_[1] for t_ in self._tspec], dtype=np.intp)
-                cols = np.array([t_[0] for t_ in self._tspec], dtype=np.intp)
-                y = np.ones(T, dtype=dtype)
-                for p in range(w):
-                    y = y * C[:, p]
-                G[rows, cols] = y
+            tI, tJ, tv = self._tspec
+            if len(tI):
+                G[tJ, tI] = self.sub.vcoef()[tv]
             return G
         for k in range(len(self.blocks)):
             o, sz = self.offs[k], self.sizes[k]
@@ -2489,19 +2481,20 @@ class _Fire:
 
 _SUBSET_SERIAL = itertools.count()
 _SEG_SERIAL = itertools.count()
+#: the orders of the external times met so far, interned (every subset's
+#: programs are keyed by them: one tuple each, not one per subset)
+_PATTERNS = {}
 
 # the program cache's byte estimates (``_Segment.nbytes``, ``_Event.nbytes``,
 # ``SubsetSS._build_program``): CPython object sizes measured with
 # ``tracemalloc`` on one-field k = 4, 5 runs, rounded up
 _SEG_BYTES_BASE = 1500
 _SEG_BYTES_PER_BLOCK = 330
-_SEG_BYTES_PER_FIRING = 110
 _EVENT_BYTES_BASE = 600
 _EVENT_BYTES_PER_STATE = 40
 _FIRE_BYTES = 900
 _PROG_BYTES_BASE = 400
 _PROG_BYTES_PER_STEP = 70
-_ACT_BYTES = 230
 
 
 def _act_of(edges, I, passed):
@@ -2531,10 +2524,15 @@ class _Geo:
     no reference cycle, so they are freed as soon as the subset is.
     ``act`` memoises the active edges of a downset."""
     __slots__ = ('edge_ops', 'model', 'edges', 'slot_heads', 'slot_tails',
-                 'actm', 'dtype', 'sval', 'tails')
+                 'actm', 'dtype', 'sval', 'tails', 'ins', 'outs', '_vco')
 
-    def __init__(self, edge_ops, model, edges, slot_heads, slot_tails):
+    def __init__(self, edge_ops, model, edges, slot_heads, slot_tails,
+                 in_edges, out_edges):
         self.edge_ops = edge_ops
+        # each vertex's in / out edges, increasing: a firing's operands
+        self.ins = [tuple(sorted(x)) for x in in_edges]
+        self.outs = [tuple(sorted(x)) for x in out_edges]
+        self._vco = None
         self.model = model
         self.edges = edges
         self.slot_heads = slot_heads
@@ -2555,6 +2553,34 @@ class _Geo:
                          [e.trace for e in edge_ops])
         else:
             self.sval = None
+
+    def vcoef(self):
+        """A scalar subset's firing of each vertex as one number,
+        ``1 . c_e ... b_e ...`` over its in- then out-edges, multiplied left
+        to right (the einsum firing's arithmetic: ``_Segment._dense_G``)."""
+        v = self._vco
+        if v is None:
+            _av, cv, bv = self.sval[:3]
+            if np.iscomplexobj(np.zeros(0, self.dtype)):
+                vals = []
+                for ins, outs in zip(self.ins, self.outs):
+                    y = np.ones(1, dtype=self.dtype)
+                    for e in ins:
+                        y = y * np.array([cv[e]], dtype=self.dtype)
+                    for e in outs:
+                        y = y * np.array([bv[e]], dtype=self.dtype)
+                    vals.append(y[0])
+            else:
+                vals = []
+                for ins, outs in zip(self.ins, self.outs):
+                    y = 1.0
+                    for e in ins:
+                        y = y * cv[e]
+                    for e in outs:
+                        y = y * bv[e]
+                    vals.append(y)
+            v = self._vco = np.array(vals, dtype=self.dtype)
+        return v
 
     def act(self, I, passed):
         """``_act_of`` memoised (the programs' active-edge tuples, shared
@@ -2719,21 +2745,29 @@ class _ProgCache:
     segment, the stationary states stacked (scalar subsets) and the
     vertices' sorted in / out edges."""
     __slots__ = ('geo', 'patterns', 'segs', 'events', 'tmin_seg', 'statv',
-                 'ins', 'outs', 'wref', 'over')
+                 'wref', 'over', 'steps')
 
     def __init__(self, sub):
         self.geo = _Geo(sub.edge_ops, sub.model, sub.edges, sub.slot_heads,
-                        sub.slot_tails)
+                        sub.slot_tails, sub.in_edges, sub.out_edges)
         self.patterns = {}
         self.segs = {}
         self.events = {}
         self.tmin_seg = None
         self.statv = None
-        self.ins = [tuple(sorted(x)) for x in sub.in_edges]
-        self.outs = [tuple(sorted(x)) for x in sub.out_edges]
+        # each segment's / event's program step, one tuple shared by the
+        # programs (kept here: a step on its object would be a cycle)
+        self.steps = {}
         self.wref = weakref.ref(sub, lambda _r, s_=sub.serial:
                                 _prog_forget(s_))
         self.over = False
+
+
+    def step(self, kind, obj):
+        st = self.steps.get(obj)
+        if st is None:
+            st = self.steps[obj] = (kind, obj)
+        return st
 
 
 # ─── the compiled-program cache (``PROGRAM_CACHE_BYTES``) ─────────────────
@@ -3123,6 +3157,9 @@ class SubsetSS:
                 pc.patterns[key] = exc
                 raise
             finally:
+                # the active-edge memo serves one build (its segments keep
+                # their tuples)
+                pc.geo.actm = {}
                 if nb[0] and _prog_charge(self, nb[0]):
                     pc.over = True
             pc.patterns[key] = prog
@@ -3137,8 +3174,6 @@ class SubsetSS:
 
     def _build_program(self, pc, pattern, finite_start, nb):
         """``nb[0]`` += the bytes newly compiled."""
-        geo = pc.geo
-        n_act = len(geo.actm)
         steps = []
         src = None                      # the stationary states
         if finite_start:
@@ -3148,7 +3183,7 @@ class SubsetSS:
                 src = pc.tmin_seg = self._segment(
                     pc, blocks, None, sorted(self.free0))
                 nb[0] += src.nbytes()
-            steps.append(('seg', src))
+            steps.append(pc.step('seg', src))
         if not pattern:
             states = (src.blocks if src is not None
                       else self._stat_downsets)
@@ -3165,7 +3200,7 @@ class SubsetSS:
                 rec = pc.events[(src, after)] = [ev, None]
                 nb[0] += ev.nbytes()
             ev = rec[0]
-            steps.append(('event', ev))
+            steps.append(pc.step('event', ev))
             if j == last:
                 if ev.full is None:
                     steps.append(('empty', None))
@@ -3173,11 +3208,10 @@ class SubsetSS:
             seg = rec[1]
             if seg is None:
                 seg = rec[1] = self._next_segment(pc, ev, after, nb)
-            steps.append(('seg', seg))
+            steps.append(pc.step('seg', seg))
             src = seg
             before = after
-        nb[0] += (_PROG_BYTES_BASE + _PROG_BYTES_PER_STEP * len(steps)
-                  + _ACT_BYTES * (len(geo.actm) - n_act))
+        nb[0] += _PROG_BYTES_BASE + _PROG_BYTES_PER_STEP * len(steps)
         return tuple(steps)
 
     def _event(self, pc, src, before, after):
@@ -3249,9 +3283,8 @@ class SubsetSS:
         acts = geo.acts(blocks, passed)
         _check_transient(self, acts)
         index = {I: k for k, I in enumerate(blocks)}
-        tspec = []
+        tI, tJ, tv = [], [], []
         pl = set(placeable)
-        ins, outs = pc.ins, pc.outs
         for kI, I in enumerate(blocks):
             for v in sorted(pl - I):
                 if not self.preds[v] <= I:
@@ -3259,7 +3292,11 @@ class SubsetSS:
                 kJ = index.get(I | {v})
                 if kJ is None:
                     continue
-                tspec.append((kI, kJ, ins[v], outs[v]))
+                tI.append(kI)
+                tJ.append(kJ)
+                tv.append(v)
+        tspec = (np.array(tI, dtype=np.intp), np.array(tJ, dtype=np.intp),
+                 np.array(tv, dtype=np.intp))
         depth = len(pl) + sum(
             self.edge_ops[k_].n - 1
             for k_, (t, h, _e, _i) in enumerate(self.edges)
@@ -3287,7 +3324,8 @@ class SubsetSS:
             else:
                 groups.append([i])
                 gv.append(vals[i])
-        return tuple(tuple(sorted(g)) for g in groups), gv
+        pat = tuple(tuple(sorted(g)) for g in groups)
+        return _PATTERNS.setdefault(pat, pat), gv
 
     def scalar_factor(self, free_vals, tie_ctx):
         """Product of the constant rows' factors; 0 when one is EMPTY."""
@@ -4706,9 +4744,9 @@ PREFETCH_BYTES_PER_POINT = 24
 
 
 def diagram_estimate(typed_diagram, propagator_data, num_params, has_delta,
-                     n_tau=1, n_perm=1):
+                     n_tau=1, n_perm=1, k=None):
     """Upper bound (bytes) of what the route holds for one diagram (item
-    35's pre-pass): ``(stationary, transient)``.
+    35's pre-pass): ``(stationary, transient, programs)``.
 
     The diagram DAG (prediagram edges ``u -> v``: ``Δt = t_v - t_u``; the
     leaves, the external times, are its sinks) is rebuilt as Phase J builds
@@ -4733,8 +4771,15 @@ def diagram_estimate(typed_diagram, propagator_data, num_params, has_delta,
     the uncontracted DAG.  ``transient``: one segment system at a time, at
     most ``D = sum b(I)`` over all downsets of a subset (``6 D`` vectors
     plus the dense ``2 D^2`` generator, ``D`` capped at ``OP_DENSE_MAX``).
-    ``has_delta(pi, ri)``: whether the entry has a δ part (the pre-pass's
-    own test).  ``None`` when the diagram is not covered."""
+    ``programs``: at ``k >= 3`` (``k``, or the ``n_perm = k!`` Wick
+    permutations), the compiled per-ordering programs of each subset
+    (``SubsetSS._program``), ``PROGRAM_BYTES_PER_DOWNSET x k`` bytes per
+    downset of its DAG (measured at k = 3..5: 500-1500 bytes per downset,
+    growing with k); the run holds at most ``PROGRAM_CACHE_BYTES`` of them
+    plus one subset's (``final_integral.estimate_modesum_plans``).  At
+    ``k <= 2`` a subset has at most three orderings, a few segments: not
+    counted.  ``has_delta(pi, ri)``: whether the entry has a δ part (the
+    pre-pass's own test).  ``None`` when the diagram is not covered."""
     model, _why = realization_for(propagator_data, num_params)
     if model is None:
         return None
@@ -4743,13 +4788,24 @@ def diagram_estimate(typed_diagram, propagator_data, num_params, has_delta,
     if layouts is None:
         return None
     item = 8 if model.is_real else 16
-    stat = trans = 0
+    if k is None:
+        k = 1
+        while math.factorial(k) < n_perm:
+            k += 1
+    stat = trans = prog = 0
     for (nv, leaf_mask, edges, mult) in layouts:
-        s_, t_ = _layout_estimate(nv, leaf_mask, edges, item, n_tau, n_perm)
+        s_, t_, n_ds = _layout_estimate(nv, leaf_mask, edges, item, n_tau,
+                                        n_perm)
         stat += mult * s_
         trans = max(trans, t_)
-    return stat, trans
+        if k >= 3:
+            prog += mult * n_ds * PROGRAM_BYTES_PER_DOWNSET * k
+    return stat, trans, prog
 
+
+#: the pre-pass's compiled-program bytes per downset of a subset's DAG and
+#: per external time (``diagram_estimate``)
+PROGRAM_BYTES_PER_DOWNSET = 500
 
 #: placements of a diagram's kernel slots enumerated by the pre-pass before
 #: it charges every slot-capable line as a kernel line in one layout
@@ -4962,8 +5018,9 @@ def _line_layouts(typed_diagram, model, propagator_data, num_params,
 
 
 def _layout_estimate(nv, leaf_mask, edges, item, n_tau, n_perm):
-    """``(stationary, transient)`` bytes of one layout over its δ-subsets
-    (``diagram_estimate``)."""
+    """``(stationary, transient, downsets)`` of one layout over its
+    δ-subsets (``diagram_estimate``): bytes, bytes, and the downsets of the
+    subsets' DAGs summed (unweighted: the compiled programs' size)."""
     ckey = (nv, leaf_mask, edges, item, n_tau, n_perm)
     hit = _EST_CACHE.get(ckey)
     if hit is not None:
@@ -4984,27 +5041,34 @@ def _layout_estimate(nv, leaf_mask, edges, item, n_tau, n_perm):
             or len(didx) > PREPASS_MAX_DELTA_EDGES):
         if cheap_stat * item <= PREPASS_CHEAP_BYTES:
             stat_sum, full_sum = cheap_stat, (2 ** nv) * prod_n
+            # the programs' count, exactly at k >= 3 (where they are
+            # charged): few internal downsets in this branch
+            n_ds = (_downset_count(nv, leaf_mask, edges) if n_perm >= 6
+                    else 2 ** nv)
         else:
-            stat_sum, full_sum = _downset_sums(
-                nv, leaf_mask, [(u, v, max(n, 1)) for (u, v, n, _d) in edges])
+            stat_sum, full_sum, n_ds = _downset_sums(
+                nv, leaf_mask, [(u, v, max(n, 1)) for (u, v, n, _d) in edges],
+                count=True)
         D = full_sum
         Dd = min(D, OP_DENSE_MAX)
         out = (n_sub_built * (stat_sum * item + prefetch),
-               6 * D * item + 2 * Dd * Dd * item)
+               6 * D * item + 2 * Dd * Dd * item, n_sub_built * n_ds)
     else:
         stat = 0
         Dmax = 0
+        n_ds = 0
         for bits in range(n_sub):
             delta = {didx[j] for j in range(len(didx)) if bits >> j & 1}
             red = _contract(nv, leaf_mask, edges, delta)
             if red is None:
                 continue                # a stateless line kept smooth
             nv2, lm2, e2 = red
-            s_sum, f_sum = _downset_sums(nv2, lm2, e2)
+            s_sum, f_sum, c_ = _downset_sums(nv2, lm2, e2, count=True)
             stat += s_sum * item + prefetch
             Dmax = max(Dmax, f_sum)
+            n_ds += c_
         Dd = min(Dmax, OP_DENSE_MAX)
-        out = (stat, 6 * Dmax * item + 2 * Dd * Dd * item)
+        out = (stat, 6 * Dmax * item + 2 * Dd * Dd * item, n_ds)
     if len(_EST_CACHE) > 4096:
         _EST_CACHE.clear()
     _EST_CACHE[ckey] = out
@@ -5085,10 +5149,11 @@ def _find_cycle(nodes, succ):
     return None
 
 
-def _downset_sums(nv, leaf_mask, edges):
+def _downset_sums(nv, leaf_mask, edges, count=False):
     """``(sum b(I) over the downsets without a leaf, sum b(I) over all
     downsets)`` of the DAG (``edges``: ``(u, v, n_e)``), enumerated up to
-    ``PREPASS_MAX_DOWNSETS`` (beyond: ``2^nv x prod n_e``)."""
+    ``PREPASS_MAX_DOWNSETS`` (beyond: ``2^nv x prod n_e``); with ``count``
+    also the number of downsets (beyond: ``2^nv``)."""
     preds = [0] * nv
     for (u, v, _n) in edges:
         preds[v] |= 1 << u
@@ -5109,7 +5174,8 @@ def _downset_sums(nv, leaf_mask, edges):
                         blk = 1
                         for (_u, _v, n) in edges:
                             blk *= n
-                        return (2 ** nv) * blk, (2 ** nv) * blk
+                        out = ((2 ** nv) * blk, (2 ** nv) * blk)
+                        return out + (2 ** nv,) if count else out
         frontier = nxt
     stat = full = 0
     for I in seen:
@@ -5120,7 +5186,39 @@ def _downset_sums(nv, leaf_mask, edges):
         full += sz
         if not I & leaf_mask:
             stat += sz
-    return stat, full
+    return (stat, full, len(seen)) if count else (stat, full)
+
+
+def _downset_count(nv, leaf_mask, edges):
+    """The number of downsets of the DAG (``edges``: ``(u, v, ...)``; the
+    leaves in ``leaf_mask`` are sinks): each downset of the other vertices
+    ``I`` with every subset of the leaves whose predecessors are all in
+    ``I``.  ``2^nv`` beyond ``PREPASS_MAX_DOWNSETS`` internal downsets."""
+    preds = [0] * nv
+    for e in edges:
+        preds[e[1]] |= 1 << e[0]
+    inner = [v for v in range(nv) if not (leaf_mask >> v) & 1]
+    leaves = [preds[v] for v in range(nv) if (leaf_mask >> v) & 1]
+    seen = {0}
+    frontier = [0]
+    while frontier:
+        nxt = []
+        for I in frontier:
+            for v in inner:
+                b = 1 << v
+                if I & b or (preds[v] & ~I):
+                    continue
+                J = I | b
+                if J not in seen:
+                    seen.add(J)
+                    nxt.append(J)
+                    if len(seen) > PREPASS_MAX_DOWNSETS:
+                        return 2 ** nv
+        frontier = nxt
+    n = 0
+    for I in seen:
+        n += 1 << sum(1 for p in leaves if not p & ~I)
+    return n
 
 
 _EST_CACHE = {}
