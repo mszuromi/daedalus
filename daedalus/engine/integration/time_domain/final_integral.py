@@ -8089,6 +8089,13 @@ def integrate_diagram(
         _dc['n_ext'] = _k
         _dc['loop_number'] = loop_number
 
+    # the state-space closures that evaluate all the permutations of one
+    # call at once (``statespace.SubsetSS.evaluate_perms``; ``None``: one
+    # by one)
+    _batches = [getattr(c, 'batch', None) for c in subset_contributions]
+    if not any(b is not None for b in _batches):
+        _batches = None
+
     def contribution(*ext_time_values):
         if len(ext_time_values) != len(ext_time_vars):
             raise ValueError(
@@ -8140,7 +8147,8 @@ def integrate_diagram(
             return diagram_sum(
                 _perms, _k, origin_leaf_idx, free_ext_idx, _comp,
                 ext_time_values, len(subset_contributions),
-                lambda j, fv, tc: subset_contributions[j](fv, None, tc))
+                lambda j, fv, tc: subset_contributions[j](fv, None, tc),
+                _batches)
         _call_serial = _next_hook_call_serial()
         _raw_times = tuple(ext_time_values)
         total = 0.0 + 0.0j
