@@ -176,6 +176,21 @@ Numerics
 * **τ batches** (``SubsetSS.evaluate_many``, ``tau_grid_prefetch``): points
   that share the order of the external times reuse the stationary state and
   the first event; the last segment is stepped from one length to the next.
+* **Programs** (``SubsetSS._program``): the program of one order of the
+  external times is a tuple of references to events and segments that every
+  order of the subset reaching them shares (a segment per set of blocks and
+  slots passed, an event per source and slots passed), held in a cache
+  capped at ``PROGRAM_CACHE_BYTES`` over all subsets; the firings are kept
+  as index arrays.  A subset whose edges are all scalar entries runs its
+  programs on flat arrays (an event: a gather and a left-to-right product of
+  its operands; a segment's dense generator from per-edge numbers), the
+  same arithmetic as the einsum firings to the bit.
+* **Wick permutations** (``SubsetSS.evaluate_perms``, at least
+  ``PERM_BATCH_MIN`` of them, scalar subsets): the permutations of one call
+  run together: a state reached by the same events over the same lengths is
+  computed once, an event fires all the states it serves at once, and the
+  Taylor actions of one segment advance together (a matrix-matrix product
+  per term: within a few ulp of the matrix-vector products).
 
 C0 output.  On a line of the external times (k = 2: the lag on one
 side of 0; a k >= 3 slice whose swept leg is first or last) the order of the
@@ -205,9 +220,12 @@ is charged against ``PHASE_J_MEM_BUDGET_GB`` through the Phase J memory pre-pass
 (``final_integral.phase_j_memory_scope``); over budget raises
 ``PhaseJResourceError`` before anything is allocated.  A segment system is
 checked the same way (its working set alone) when it is first built, at the
-first evaluation that needs it.  Not charged: the module's caches that
-outlive a run (dense segment generators and Kronecker sums, one LRU capped
-at ``DENSE_CACHE_BYTES``; the last ``_REAL_CACHE_MAX`` realizations) and
+first evaluation that needs it.  At k >= 3 the pre-pass also charges the
+compiled programs (``diagram_estimate``): their estimated sum, at most
+``PROGRAM_CACHE_BYTES``, plus the largest diagram's.  Not charged: the
+module's caches that outlive a run (dense segment generators and Kronecker
+sums, one LRU capped at ``DENSE_CACHE_BYTES``; the last ``_REAL_CACHE_MAX``
+realizations) and
 the structured resolvent solve's matrices (per group of axes, shared by the
 patterns with the same entries there: triangular Kronecker sums of at most
 ``STRUCT_GROUP_MAX`` squared entries and their basis changes), kept with
@@ -2947,10 +2965,6 @@ class SubsetSS:
         if pc is None:
             pc = self._pc = _ProgCache(self)
         return pc
-
-    @property
-    def geo(self):
-        return self._progs().geo
 
     def _drop_programs(self, block=False):
         """Drop the compiled programs (the shared segments and events, the

@@ -1056,10 +1056,10 @@ def _phase_j_memory_preflight(diagram_records, propagator_data, num_params,
               + (f"; state-space route: {est['ss_diagrams']} diagrams, "
                  f"<= {est['ss_bytes'] / 1e9:.3g} GB of stationary states "
                  f"+ {est['ss_transient_bytes'] / 1e9:.3g} GB of segment "
-                 f"working set"
-                 + (f" + {est['ss_program_bytes'] / 1e9:.3g} GB of compiled "
-                    f"per-ordering programs" if est.get('ss_program_bytes')
-                    else '') if est.get('ss_diagrams') else '')
+                 f"working set" if est.get('ss_diagrams') else '')
+              + (f"; compiled per-ordering programs <= "
+                 f"{est['ss_program_bytes'] / 1e9:.3g} GB"
+                 if est.get('ss_program_bytes') else '')
               + (f"; budget {budget / 1e9:.3g} GB ({budget_rule})"
                  if budget is not None else f'; no budget ({budget_rule})')
               + (f"; evaluate-and-discard: one diagram at a time, <= "
