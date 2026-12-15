@@ -1870,9 +1870,9 @@ class _Segment:
                 o += sz
             self.offs = offs
             self.D = o
-        # every block one state (every active edge a scalar entry): the
-        # dense generator is assembled from flat arrays (``_dense_G``)
-        self.scalar = self.D == nb
+        # every edge of the subset a scalar entry (one state per block):
+        # the dense generator is assembled from flat arrays (``_dense_G``)
+        self.scalar = bool(scalar)
         self._unitary = None
         # the firings: (block in, block out, vertex placed), int arrays
         self._tspec = tspec
