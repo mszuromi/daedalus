@@ -677,14 +677,18 @@ def _const_row_verdict(a_int, a_ext, c0, free_ext_vals, kind='edge',
 
 
 def diagram_sum(perms, k, origin_leaf_idx, free_ext_idx, comp,
-                ext_time_values, n_subsets, subset_value):
+                ext_time_values, n_subsets, subset_value, subset_batch=None):
     """One diagram's value at ``ext_time_values``: the sum over the Wick
     permutations ``perms`` and the subsets ``0 .. n_subsets-1`` of
     ``subset_value(j, free_vals, tie_ctx)``, divided by ``comp`` -- the
     arithmetic of ``final_integral.integrate_diagram``'s ``contribution``
-    (which calls this without a subset hook) and of a spawned worker."""
+    (which calls this without a subset hook) and of a spawned worker.
+    ``subset_batch`` (optional, per subset): a callable that returns the
+    values at all the permutations' ``(free_vals, tie_ctx)`` at once, or
+    ``None`` to have them taken one by one; the sum is formed in the same
+    order either way."""
     raw_times = tuple(ext_time_values)
-    total = 0.0 + 0.0j
+    pts = []
     for perm in perms:
         permuted = [ext_time_values[perm[j]] for j in range(k)]
         if origin_leaf_idx is not None:
@@ -694,6 +698,22 @@ def diagram_sum(perms, k, origin_leaf_idx, free_ext_idx, comp,
         tie_ctx = _TieContext(
             raw_times, tuple(perm[j] for j in free_ext_idx),
             None if origin_leaf_idx is None else perm[origin_leaf_idx])
+        pts.append((free_vals, tie_ctx))
+    total = 0.0 + 0.0j
+    if subset_batch is None:
+        for free_vals, tie_ctx in pts:
+            for j in range(n_subsets):
+                total = total + complex(subset_value(j, free_vals, tie_ctx))
+        return total / comp
+    cols = []
+    for j in range(n_subsets):
+        b = subset_batch[j]
+        col = None if b is None else b(pts)
+        cols.append(col)
+    for p_, (free_vals, tie_ctx) in enumerate(pts):
         for j in range(n_subsets):
-            total = total + complex(subset_value(j, free_vals, tie_ctx))
+            col = cols[j]
+            v = (subset_value(j, free_vals, tie_ctx) if col is None
+                 else col[p_])
+            total = total + complex(v)
     return total / comp

@@ -176,6 +176,21 @@ Numerics
 * **τ batches** (``SubsetSS.evaluate_many``, ``tau_grid_prefetch``): points
   that share the order of the external times reuse the stationary state and
   the first event; the last segment is stepped from one length to the next.
+* **Programs** (``SubsetSS._program``): the program of one order of the
+  external times is a tuple of references to events and segments that every
+  order of the subset reaching them shares (a segment per set of blocks and
+  slots passed, an event per source and slots passed), held in a cache
+  capped at ``PROGRAM_CACHE_BYTES`` over all subsets; the firings are kept
+  as index arrays.  A subset whose edges are all scalar entries runs its
+  programs on flat arrays (an event: a gather and a left-to-right product of
+  its operands; a segment's dense generator from per-edge numbers), the
+  same arithmetic as the einsum firings to the bit.
+* **Wick permutations** (``SubsetSS.evaluate_perms``, at least
+  ``PERM_BATCH_MIN`` of them, scalar subsets): the permutations of one call
+  run together: a state reached by the same events over the same lengths is
+  computed once, an event fires all the states it serves at once, and the
+  Taylor actions of one segment advance together (a matrix-matrix product
+  per term: within a few ulp of the matrix-vector products).
 
 C0 output.  On a line of the external times (k = 2: the lag on one
 side of 0; a k >= 3 slice whose swept leg is first or last) the order of the
@@ -205,9 +220,12 @@ is charged against ``PHASE_J_MEM_BUDGET_GB`` through the Phase J memory pre-pass
 (``final_integral.phase_j_memory_scope``); over budget raises
 ``PhaseJResourceError`` before anything is allocated.  A segment system is
 checked the same way (its working set alone) when it is first built, at the
-first evaluation that needs it.  Not charged: the module's caches that
-outlive a run (dense segment generators and Kronecker sums, one LRU capped
-at ``DENSE_CACHE_BYTES``; the last ``_REAL_CACHE_MAX`` realizations) and
+first evaluation that needs it.  At k >= 3 the pre-pass also charges the
+compiled programs (``diagram_estimate``): their estimated sum, at most
+``PROGRAM_CACHE_BYTES`` plus the largest diagram's.  Not charged: the
+module's caches that outlive a run (dense segment generators and Kronecker
+sums, one LRU capped at ``DENSE_CACHE_BYTES``; the last ``_REAL_CACHE_MAX``
+realizations) and
 the structured resolvent solve's matrices (per group of axes, shared by the
 patterns with the same entries there: triangular Kronecker sums of at most
 ``STRUCT_GROUP_MAX`` squared entries and their basis changes), kept with
@@ -219,7 +237,8 @@ import itertools
 import math
 import os
 import threading
-from collections import OrderedDict
+import weakref
+from collections import OrderedDict, deque
 
 import numpy as np
 import scipy.linalg as sl
@@ -289,6 +308,16 @@ STATIONARY_FACTORISE = True
 MAX_DOWNSETS = 50000
 #: bytes of dense segment generators kept across calls (LRU)
 DENSE_CACHE_BYTES = 256 * 2 ** 20
+#: bytes of compiled per-ordering programs (``SubsetSS._program``: the
+#: segments and events a subset's orderings share, and the programs that
+#: reference them) kept across calls, over all subsets; beyond it the least
+#: recently used subsets drop theirs (rebuilt at their next use)
+PROGRAM_CACHE_BYTES = 512 * 2 ** 20
+#: evaluate the Wick permutations of one call of a scalar subset together
+#: (``SubsetSS.evaluate_perms``: shared prefixes once, events and segment
+#: actions over all the states they serve at once) when a call has at least
+#: this many; ``0`` turns it off (every permutation by ``evaluate``)
+PERM_BATCH_MIN = 3
 #: at most this many smooth edges (einsum labels)
 MAX_EDGES = 50
 
@@ -722,6 +751,7 @@ def _clear_caches():
     with _DENSE_LOCK:
         _DENSE_CACHE.clear()
         _DENSE_BYTES[0] = 0
+    release_programs()
 
 
 # ─── per-entry operators ──────────────────────────────────────────────────
@@ -1667,6 +1697,74 @@ def _taylor_action(apply_A, mu, dnorms, x, t, min_terms=0):
     return F
 
 
+def _taylor_action_stack(segs, s, dtype):
+    """``_taylor_action`` of columns of several dense segments that share
+    the step count ``s``: ``segs`` = ``[(A, mu, min_terms, [(x, t, m)])]``
+    (``A`` trace shifted by ``mu``; ``m`` the column's ``_taylor_params``
+    order).  The segments are stacked (zero padded) and each term is one
+    batched product over all of them; every column keeps its own ``m``,
+    scaling ``t / (s j)``, ``e^{t mu / s}`` and stopping test, so it rounds
+    within a few ulp of ``_taylor_action`` (the products differ, the padding
+    adds exact zeros).  Returns the columns in order."""
+    nseg = len(segs)
+    Dm = max(A.shape[0] for (A, _mu, _mt, _c) in segs)
+    cm = max(len(c) for (_A, _mu, _mt, c) in segs)
+    dt = np.result_type(dtype, *[A.dtype for (A, _mu, _mt, _c) in segs])
+    A3 = np.zeros((nseg, Dm, Dm), dtype=dt)
+    F = np.zeros((nseg, Dm, cm), dtype=dt)
+    T = np.zeros((nseg, cm))
+    M = np.zeros((nseg, cm), dtype=np.intp)       # 0: a padding column
+    MT = np.zeros((nseg, 1), dtype=np.intp)
+    etas = []
+    for q, (A, mu, mt, cols) in enumerate(segs):
+        D = A.shape[0]
+        A3[q, :D, :D] = A
+        mt_ = 0 if s > 1 else mt
+        MT[q, 0] = mt_
+        row = []
+        for c, (x, t, m) in enumerate(cols):
+            F[q, :D, c] = x
+            T[q, c] = t
+            M[q, c] = max(m, mt_)
+            row.append(np.exp(t * mu / s))
+        row += [1.0] * (cm - len(cols))
+        etas.append(row)
+    eta = np.array(etas)
+    if eta.dtype != F.dtype and np.iscomplexobj(eta):
+        F = F.astype(eta.dtype)
+        A3 = A3.astype(eta.dtype)
+    nmv = 0
+    for _q in range(nseg):
+        _count('ss_segments_taylor', len(segs[_q][3]))
+    valid = M > 0
+    b = F
+    for _ in range(s):
+        c1 = np.abs(b).max(axis=1)
+        act = valid.copy()
+        j = 0
+        while act.any():
+            j += 1
+            bb = np.matmul(A3, b) * (T / (s * j))[:, None, :]
+            nmv += int(act.sum())
+            a3 = act[:, None, :]
+            b = np.where(a3, bb, b)
+            F = np.where(a3, F + bb, F)
+            c2 = np.abs(bb).max(axis=1)
+            stop = (c1 + c2 <= _TOL * np.abs(F).max(axis=1)) & (j >= MT)
+            stop |= j >= M
+            c1 = np.where(act, c2, c1)
+            act &= ~stop
+        F = F * eta[:, None, :]
+        b = F
+    _count('ss_taylor_matvecs', nmv)
+    out = []
+    for q, (A, _mu, _mt, cols) in enumerate(segs):
+        D = A.shape[0]
+        for c in range(len(cols)):
+            out.append(np.ascontiguousarray(F[q, :D, c]))
+    return out
+
+
 #: largest ``A`` whose ``||A^2||_1`` is formed exactly (n^3 flops, a few seconds
 #: at the limit; ``A`` is already held dense)
 _EXACT_NORM_N = 2000
@@ -1742,25 +1840,54 @@ def _onenormest_power(A, p):
 
 class _Segment:
     """The block system of one finite segment: blocks = downsets reachable
-    in it, each with its active edges; firings between them."""
+    in it, each with its active edges; firings between them.  One segment
+    serves every ordering of the subset that reaches the same blocks with
+    the same slots passed (``SubsetSS._next_segment``).  ``sub``: the
+    subset's ``_Geo`` (no reference back to the subset).  The firings are
+    kept as ``(kI, kJ, in-edges, out-edges)``; their ``_Fire`` operators
+    (``trans``) are built when a matrix-free or legacy path asks."""
 
-    def __init__(self, sub, blocks, acts, trans, key, depth=0):
+    def __init__(self, sub, blocks, acts, tspec, key, depth=0,
+                 scalar=False):
+        """``scalar``: every edge of the subset is a scalar entry (one
+        state per block; the block metadata is then trivial)."""
         self.sub = sub
         self.blocks = blocks
         self.index = {I: k for k, I in enumerate(blocks)}
         self.acts = acts
-        self.ents = [tuple(sub.edge_ops[e] for e in act) for act in acts]
-        self.shapes = [tuple(e.n for e in en) for en in self.ents]
-        self.sizes = [int(np.prod(sh, dtype=np.int64)) for sh in self.shapes]
-        offs, o = [], 0
-        for sz in self.sizes:
-            offs.append(o)
-            o += sz
-        self.offs = offs
-        self.D = o
-        self.trans = trans          # (kI, kJ, sublist operands builder)
+        nb = len(blocks)
+        if scalar:
+            self._entsl = None
+            self._shapes = None
+            self.sizes = [1] * nb
+            self.offs = list(range(nb))
+            self.D = nb
+        else:
+            self._entsl = [tuple(sub.edge_ops[e] for e in act)
+                           for act in acts]
+            self._shapes = [tuple(e.n for e in en) for en in self._entsl]
+            sizes = []
+            for sh in self._shapes:
+                sz = 1
+                for n_ in sh:
+                    sz *= n_
+                sizes.append(sz)
+            self.sizes = sizes
+            offs, o = [], 0
+            for sz in sizes:
+                offs.append(o)
+                o += sz
+            self.offs = offs
+            self.D = o
+        # every edge of the subset a scalar entry (one state per block):
+        # the dense generator is assembled from flat arrays (``_dense_G``)
+        self.scalar = bool(scalar)
+        self._unitary = None
+        # the firings: (block in, block out, vertex placed), int arrays
+        self._tspec = tspec
+        self._trans = None
         self.key = key
-        self._sd = [sub.model.solve_data(en) for en in self.ents]
+        self._sdl = None
         self._dnorms_free = None
         self._dnorms_scaled = None
         self._seg_d = None
@@ -1769,6 +1896,70 @@ class _Segment:
         # ``depth``: firings to the deepest block plus the orders at which the
         # impulses of the edges born and completed in the segment start
         self.min_terms = min(_M_MAX, depth)
+
+    @property
+    def shapes(self):
+        """Each block's state shape (its active entries' state counts)."""
+        sh = self._shapes
+        if sh is None:
+            sh = self._shapes = [(1,) * len(a) for a in self.acts]
+        return sh
+
+    @property
+    def ents(self):
+        """Each block's active entries (``_EntryOps``)."""
+        en = self._entsl
+        if en is None:
+            ops = self.sub.edge_ops
+            en = self._entsl = [tuple(ops[e] for e in act)
+                                for act in self.acts]
+        return en
+
+    @property
+    def unitary(self):
+        """A unitary (complex Schur) basis of an entry with n >= 3."""
+        u = self._unitary
+        if u is None:
+            u = self._unitary = (not self.scalar) and any(
+                e.kind == 'schur' and e.n > 2
+                for en in self.ents for e in en)
+        return u
+
+    @property
+    def _sd(self):
+        sd = self._sdl
+        if sd is None:
+            model = self.sub.model
+            sd = self._sdl = [model.solve_data(en) for en in self.ents]
+        return sd
+
+    def _fires(self):
+        """The firings ``(kI, kJ, _Fire)``, built now (not kept)."""
+        acts = self.acts
+        geo = self.sub
+        tI, tJ, tv = self._tspec
+        return [(kI, kJ, _Fire(geo, acts[kI], geo.ins[v], geo.outs[v],
+                               acts[kJ]))
+                for kI, kJ, v in zip(tI.tolist(), tJ.tolist(), tv.tolist())]
+
+    @property
+    def trans(self):
+        """The firings ``(kI, kJ, _Fire)``, kept once asked for (the
+        matrix-free action, the resolvent and the C0 outputs use them)."""
+        t = self._trans
+        if t is None:
+            t = self._trans = self._fires()
+        return t
+
+    def nbytes(self):
+        """An estimate of the segment's own bytes (the program cache's
+        accounting; the dense generator lives in the dense LRU)."""
+        nb = (_SEG_BYTES_BASE + _SEG_BYTES_PER_BLOCK * len(self.blocks)
+              + 12 * len(self._tspec[0])
+              + 8 * sum(len(a) for a in self.acts))
+        if self._trans is not None:
+            nb += _FIRE_BYTES * len(self._trans)
+        return nb
 
     # stacking
     def stack(self, xd, dtype):
@@ -1829,16 +2020,29 @@ class _Segment:
         ``GRADED_RATIO`` of the mean one (``action``)."""
         g = self._graded
         if g is None:
-            if any(e.kind == 'schur' and e.n > 2
-                   for en in self.ents for e in en) or not self.D:
+            if self.unitary or not self.D:
                 g = False
             else:
                 mu = (self.trace() / self.D).real
                 # blocks with an active edge (a block without one is
                 # constant, not a slow mode)
-                slow = max([float(np.max(np.real(sd.lam)))
-                            for sd in self._sd if sd.ents and np.size(sd.lam)]
-                           or [-math.inf])
+                if self.scalar:
+                    # a scalar block's ``lam``: the sum of its entries'
+                    # ``dT`` (``_SolveData``), without building it
+                    dT = self.sub.sval[3]
+                    lams = []
+                    for act in self.acts:
+                        if act:
+                            lam = 0j
+                            for e in act:
+                                lam = lam + dT[e]
+                            lams.append(lam.real)
+                    slow = max(lams or [-math.inf])
+                else:
+                    slow = max([float(np.max(np.real(sd.lam)))
+                                for sd in self._sd
+                                if sd.ents and np.size(sd.lam)]
+                               or [-math.inf])
                 g = bool(mu < 0 and slow > -math.inf
                          and slow > GRADED_RATIO * mu)
             self._graded = g
@@ -1846,10 +2050,68 @@ class _Segment:
 
     def trace(self):
         tr = 0j
+        if self.scalar:
+            etr = self.sub.sval[4]
+            for act in self.acts:
+                for e in act:
+                    tr += etr[e] * 1.0
+            return tr
         for k, en in enumerate(self.ents):
             for e in en:
                 tr += e.trace * (self.sizes[k] / e.n)
         return tr
+
+    def _dense_G(self, dtype):
+        """The dense generator ``G``.  Scalar segments (one state per
+        block) take the same arithmetic as the per-block Kronecker sums and
+        the einsum firings, vectorised: a diagonal entry is
+        ``(0 + a_1) + a_2 + ...`` over the block's active edges (padded with
+        exact zeros), a firing ``1 . c_1 ... b_1 ...`` over its contracted
+        then opened edges (padded with exact ones); numpy's einsum of
+        size-1 operands multiplies them left to right, so ``G`` is the same
+        to the bit."""
+        D = self.D
+        G = np.zeros((D, D), dtype=dtype)
+        if self.scalar and not np.iscomplexobj(G):
+            # real: Python floats are the same IEEE double operations
+            av, cv, bv = self.sub.sval[:3]
+            diag = []
+            for act in self.acts:
+                x = 0.0
+                for e in act:
+                    x = x + av[e]
+                diag.append(x)
+            if D:
+                G[np.arange(D), np.arange(D)] = diag
+            tI, tJ, tv = self._tspec
+            if len(tI):
+                G[tJ, tI] = self.sub.vcoef()[tv]
+            return G
+        if self.scalar:
+            av, cv, bv = self.sub.sval[:3]
+            w = max((len(a) for a in self.acts), default=0)
+            if w:
+                Ad = np.array([[av[e] for e in act]
+                               + [0.0] * (w - len(act))
+                               for act in self.acts], dtype=dtype)
+                d = np.zeros(D, dtype=dtype)
+                for p in range(w):
+                    d = d + Ad[:, p]
+                G[np.arange(D), np.arange(D)] = d
+            tI, tJ, tv = self._tspec
+            if len(tI):
+                G[tJ, tI] = self.sub.vcoef()[tv]
+            return G
+        for k in range(len(self.blocks)):
+            o, sz = self.offs[k], self.sizes[k]
+            G[o:o + sz, o:o + sz] = self._sd[k].kron_sum(dtype)
+        for (kI, kJ, fire) in (self._trans if self._trans is not None
+                               else self._fires()):
+            o, sz = self.offs[kI], self.sizes[kI]
+            oJ, szJ = self.offs[kJ], self.sizes[kJ]
+            basis = np.eye(sz, dtype=dtype).reshape(self.shapes[kI] + (sz,))
+            G[oJ:oJ + szJ, o:o + sz] = fire(basis, batch=True).reshape(szJ, sz)
+        return G
 
     def dense(self, dtype):
         key = ('G', self.key)
@@ -1857,15 +2119,7 @@ class _Segment:
         if hit is not None:
             return hit[0]
         D = self.D
-        G = np.zeros((D, D), dtype=dtype)
-        for k in range(len(self.blocks)):
-            o, sz = self.offs[k], self.sizes[k]
-            G[o:o + sz, o:o + sz] = self._sd[k].kron_sum(dtype)
-        for (kI, kJ, fire) in self.trans:
-            o, sz = self.offs[kI], self.sizes[kI]
-            oJ, szJ = self.offs[kJ], self.sizes[kJ]
-            basis = np.eye(sz, dtype=dtype).reshape(self.shapes[kI] + (sz,))
-            G[oJ:oJ + szJ, o:o + sz] = fire(basis, batch=True).reshape(szJ, sz)
+        G = self._dense_G(dtype)
         mu = np.trace(G) / D if D else 0.0
         if self.sub.model.is_real:
             mu = float(np.real(mu))
@@ -2031,7 +2285,8 @@ class _Segment:
         for k in range(nb):
             r, sz = roffs[k], self.sizes[k]
             G[r:r + sz, r:r + sz] = self._sd[k].kron_sum(dt, 'T')
-        for (kI, kJ, fire) in self.trans:
+        for (kI, kJ, fire) in (self._trans if self._trans is not None
+                               else self._fires()):
             rI, szI = roffs[kI], self.sizes[kI]
             rJ, szJ = roffs[kJ], self.sizes[kJ]
             basis = np.eye(szI, dtype=dt).reshape(self.shapes[kI] + (szI,))
@@ -2095,8 +2350,7 @@ class _Segment:
             apply_A = ((lambda y: self.apply(y) - mu * y) if mu != 0
                        else self.apply)
         _m, s_ = _taylor_params(dn, L)
-        unitary = any(e.kind == 'schur' and e.n > 2
-                      for en in self.ents for e in en)
+        unitary = self.unitary
         lim = (TAYLOR_S_MAX_SCHUR if unitary else
                TAYLOR_S_MAX_GRADED if self.graded() else TAYLOR_S_MAX)
         if s_ > lim and self.D <= TRI_DENSE_MAX:
@@ -2189,6 +2443,359 @@ class _Fire:
 
 
 _SUBSET_SERIAL = itertools.count()
+#: the orders of the external times met so far, interned (every subset's
+#: programs are keyed by them: one tuple each, not one per subset)
+_PATTERNS = {}
+
+# the program cache's byte estimates (``_Segment.nbytes``, ``_Event.nbytes``,
+# ``SubsetSS._build_program``): CPython object sizes measured with
+# ``tracemalloc`` on one-field k = 4, 5 runs, rounded up
+_SEG_BYTES_BASE = 1500
+_SEG_BYTES_PER_BLOCK = 330
+_EVENT_BYTES_BASE = 600
+_EVENT_BYTES_PER_STATE = 40
+_FIRE_BYTES = 900
+_PROG_BYTES_BASE = 400
+_PROG_BYTES_PER_STEP = 70
+
+
+def _act_of(edges, I, passed):
+    """Active edges (increasing ids) of downset ``I`` once the slots in
+    ``passed`` are behind (``None``: the stationary segment)."""
+    acc = []
+    for k_, (t, h, _e, _i) in enumerate(edges):
+        if t[0] == 'v':
+            t_done = t[1] in I
+        else:
+            t_done = passed is not None and t[1] in passed
+        if not t_done:
+            continue
+        if h[0] == 'v':
+            h_done = h[1] in I
+        else:
+            h_done = passed is not None and h[1] in passed
+        if not h_done:
+            acc.append(k_)
+    return tuple(acc)
+
+
+class _Geo:
+    """What a subset's segments, events and firings need of it (the edge
+    operators, the model, the edges and the slots' edges) without a
+    reference back to the subset: a subset and its compiled programs form
+    no reference cycle, so they are freed as soon as the subset is.
+    ``act`` memoises the active edges of a downset."""
+    __slots__ = ('edge_ops', 'model', 'edges', 'slot_heads', 'slot_tails',
+                 'actm', 'dtype', 'sval', 'tails', 'ins', 'outs', '_vco')
+
+    def __init__(self, edge_ops, model, edges, slot_heads, slot_tails,
+                 in_edges, out_edges):
+        self.edge_ops = edge_ops
+        # each vertex's in / out edges, increasing: a firing's operands
+        self.ins = [tuple(sorted(x)) for x in in_edges]
+        self.outs = [tuple(sorted(x)) for x in out_edges]
+        self._vco = None
+        self.model = model
+        self.edges = edges
+        self.slot_heads = slot_heads
+        self.slot_tails = slot_tails
+        self.actm = {}
+        self.dtype = model.dtype
+        # each edge's tail: (is a vertex, index)
+        self.tails = [(t[0] == 'v', t[1]) for (t, _h, _e, _i) in edges]
+        # a scalar subset's per-edge numbers (``a``, ``c``, ``b``, ``dT``,
+        # ``trace``) as Python scalars: the flat arrays are built from them
+        if edge_ops and all(e.n == 1 for e in edge_ops):
+            py = complex if np.iscomplexobj(np.zeros(0, model.dtype)) \
+                else float
+            self.sval = ([py(e.a[0, 0]) for e in edge_ops],
+                         [py(e.c[0]) for e in edge_ops],
+                         [py(e.b[0]) for e in edge_ops],
+                         [complex(e.dT[0]) for e in edge_ops],
+                         [e.trace for e in edge_ops])
+        else:
+            self.sval = None
+
+    def vcoef(self):
+        """A scalar subset's firing of each vertex as one number,
+        ``1 . c_e ... b_e ...`` over its in- then out-edges, multiplied left
+        to right (the einsum firing's arithmetic: ``_Segment._dense_G``)."""
+        v = self._vco
+        if v is None:
+            _av, cv, bv = self.sval[:3]
+            if np.iscomplexobj(np.zeros(0, self.dtype)):
+                vals = []
+                for ins, outs in zip(self.ins, self.outs):
+                    y = np.ones(1, dtype=self.dtype)
+                    for e in ins:
+                        y = y * np.array([cv[e]], dtype=self.dtype)
+                    for e in outs:
+                        y = y * np.array([bv[e]], dtype=self.dtype)
+                    vals.append(y[0])
+            else:
+                vals = []
+                for ins, outs in zip(self.ins, self.outs):
+                    y = 1.0
+                    for e in ins:
+                        y = y * cv[e]
+                    for e in outs:
+                        y = y * bv[e]
+                    vals.append(y)
+            v = self._vco = np.array(vals, dtype=self.dtype)
+        return v
+
+    def act(self, I, passed):
+        """``_act_of`` memoised (the programs' active-edge tuples, shared
+        by their segments and events)."""
+        key = (I, passed)
+        out = self.actm.get(key)
+        if out is None:
+            out = self.actm[key] = _act_of(self.edges, I, passed)
+        return out
+
+    def acts(self, blocks, passed):
+        """``act(I, passed)`` of each downset in ``blocks``: with the slots
+        fixed, an edge is active in ``I`` iff its tail vertex is in ``I``
+        (or its tail slot passed) and its head vertex is not (or its head
+        slot not passed); the same tuples as ``_act_of``."""
+        tests = []                      # (edge, vertex in I, vertex not in I)
+        for k_, (t, h, _e, _i) in enumerate(self.edges):
+            if t[0] == 'v':
+                vin = t[1]
+            elif passed is not None and t[1] in passed:
+                vin = None
+            else:
+                continue                # tail slot not passed: never
+            if h[0] == 'v':
+                vout = h[1]
+            elif passed is not None and h[1] in passed:
+                continue                # head slot passed: never
+            else:
+                vout = None
+            tests.append((k_, vin, vout))
+        memo = self.actm
+        out = []
+        for I in blocks:
+            key = (I, passed)
+            a = memo.get(key)
+            if a is None:
+                a = memo[key] = tuple(
+                    k_ for (k_, vin, vout) in tests
+                    if (vin is None or vin in I)
+                    and (vout is None or vout not in I))
+            out.append(a)
+        return out
+
+    def ends_starts(self, before, after):
+        """The edges ending (sorted later per state) and starting (sorted)
+        at the slots passed between ``before`` and ``after``."""
+        group = sorted(after - before)
+        ends = [k_ for s_ in group for k_ in self.slot_heads[s_]]
+        starts = tuple(sorted(k_ for s_ in group
+                              for k_ in self.slot_tails[s_]))
+        return ends, starts
+
+
+class _Event:
+    """One event of the per-ordering programs (the slots ``after - before``
+    passed at one external time), shared by every ordering of the subset
+    that reaches it from the same source (the stationary states, or one
+    segment): the states ``states`` (downsets of the source that hold every
+    vertex an external time in ``after`` needs) each fire the edges ending
+    and starting there.  Iterated it yields ``(I, _Fire)`` (the legacy
+    form; the firings of a scalar subset are built then and not kept).  A
+    scalar subset's event is compiled to flat arrays: ``src`` (each state's
+    index in the source's stacked vector), ``coef`` (its firing's operands,
+    contracted then opened, padded with exact ones: ``apply`` multiplies
+    them left to right like the einsum) and, once the next segment is known,
+    ``dst`` (each state's index there)."""
+    __slots__ = ('geo', 'states', 'before', 'after', 'full', 'src', 'coef',
+                 'acoef', 'dst', 'D_next', '_fires')
+
+    def __init__(self, geo, states, before, after, full, src=None,
+                 coef=None, fires=None):
+        self.geo = geo
+        self.states = states
+        self.before = before
+        self.after = after
+        self.full = full
+        self.src = src
+        self.coef = coef
+        self.acoef = None if coef is None else np.abs(coef)
+        self.dst = None
+        self.D_next = 0
+        self._fires = fires
+
+    def specs(self):
+        """``(act_in, ends, starts, act_out)`` of each state's firing."""
+        geo = self.geo
+        ends, starts = geo.ends_starts(self.before, self.after)
+        out = []
+        for I in self.states:
+            act_in = geo.act(I, self.before)
+            out.append((act_in, tuple(sorted(e for e in ends if e in act_in)),
+                        starts, geo.act(I, self.after)))
+        return out
+
+    def __iter__(self):
+        f = self._fires
+        if f is None:
+            f = [_Fire(self.geo, *sp) for sp in self.specs()]
+        return iter(zip(self.states, f))
+
+    def __len__(self):
+        return len(self.states)
+
+    def nbytes(self):
+        nb = _EVENT_BYTES_BASE + _EVENT_BYTES_PER_STATE * len(self.states)
+        for a in (self.src, self.coef, self.acoef, self.dst):
+            if a is not None:
+                nb += a.nbytes
+        if self._fires is not None:
+            nb += _FIRE_BYTES * len(self._fires)
+        return nb
+
+    # ── the scalar subsets' flat path ────────────────────────────────────
+    def apply(self, v):
+        """The fired states (``states`` order) from the source's stacked
+        vector ``v``."""
+        y = v[self.src]
+        c = self.coef
+        for p in range(c.shape[1]):
+            y = y * c[:, p]
+        return y
+
+    def forward(self, v, dtype):
+        """``apply`` stacked into the next segment's vector."""
+        nv = np.zeros(self.D_next, dtype=dtype)
+        nv[self.dst] = self.apply(v)
+        return nv
+
+    def forward_cols(self, V, dtype):
+        """``forward`` of each column of ``V`` (elementwise: the same bits
+        as one by one)."""
+        Y = V[self.src, :]
+        c = self.coef
+        for p in range(c.shape[1]):
+            Y = Y * c[:, p, None]
+        nv = np.zeros((self.D_next, V.shape[1]), dtype=dtype)
+        nv[self.dst, :] = Y
+        return nv
+
+    def final(self, v):
+        """``(value, magnitude)`` of the full downset's scalar after this
+        (last) event, ``None`` when no state is full: the arithmetic of
+        ``_Fire.__call__`` and ``_Fire.absval``."""
+        p = self.full
+        if p is None:
+            return None
+        x = v[self.src[p]]
+        y = x
+        for c in self.coef[p]:
+            y = y * c
+        m = abs(x)
+        for c in self.acoef[p]:
+            m = m * c
+        return y.item(), float(m)
+
+
+class _ProgCache:
+    """One subset's compiled programs: ``patterns`` ((pattern, finite) ->
+    the program, or the refusal it raised), ``segs`` ((blocks, passed) ->
+    the shared ``_Segment``), ``events`` ((source segment or ``None``,
+    passed) -> ``[_Event, next _Segment or None]``), the finite start's
+    segment, the stationary states stacked (scalar subsets) and the
+    vertices' sorted in / out edges."""
+    __slots__ = ('geo', 'patterns', 'segs', 'events', 'tmin_seg', 'statv',
+                 'wref', 'over', 'steps')
+
+    def __init__(self, sub):
+        self.geo = _Geo(sub.edge_ops, sub.model, sub.edges, sub.slot_heads,
+                        sub.slot_tails, sub.in_edges, sub.out_edges)
+        self.patterns = {}
+        self.segs = {}
+        self.events = {}
+        self.tmin_seg = None
+        self.statv = None
+        # each segment's / event's program step, one tuple shared by the
+        # programs (kept here: a step on its object would be a cycle)
+        self.steps = {}
+        # freed: the serial is queued (a callback may run inside the cyclic
+        # GC, on any allocation, even one made under ``_PROG_LOCK``: it
+        # takes no lock); ``_prog_drain`` settles it
+        self.wref = weakref.ref(sub, lambda _r, s_=sub.serial:
+                                _PROG_DEAD.append(s_))
+        self.over = False
+
+
+    def step(self, kind, obj):
+        st = self.steps.get(obj)
+        if st is None:
+            st = self.steps[obj] = (kind, obj)
+        return st
+
+
+# ─── the compiled-program cache (``PROGRAM_CACHE_BYTES``) ─────────────────
+
+_PROG_LOCK = threading.Lock()
+_PROG_LRU = OrderedDict()           # subset serial -> [weakref, bytes]
+_PROG_BYTES = [0]
+_PROG_DEAD = deque()                # serials of freed subsets, not settled
+
+
+def _prog_drain():
+    """Settle the freed subsets' bytes (call with ``_PROG_LOCK`` held)."""
+    while _PROG_DEAD:
+        rec = _PROG_LRU.pop(_PROG_DEAD.popleft(), None)
+        if rec is not None:
+            _PROG_BYTES[0] -= rec[1]
+
+
+def _prog_forget(serial):
+    """A subset dropped its programs: drop its bytes from the total."""
+    with _PROG_LOCK:
+        _prog_drain()
+        rec = _PROG_LRU.pop(serial, None)
+        if rec is not None:
+            _PROG_BYTES[0] -= rec[1]
+
+
+def _prog_charge(sub, nbytes):
+    """Add ``nbytes`` of compiled programs to ``sub``'s share; whether the
+    total is now over ``PROGRAM_CACHE_BYTES``.  Over it, the subset drops
+    its programs once its evaluation is done (``_release_if_over``): the
+    subsets compiled first keep theirs, so a pass over the same diagrams at
+    the next point reuses them (an LRU would drop every one of them on such
+    a cyclic pass), and what is held stays near the cap."""
+    with _PROG_LOCK:
+        _prog_drain()
+        rec = _PROG_LRU.get(sub.serial)
+        if rec is None:
+            rec = _PROG_LRU[sub.serial] = [sub._pc.wref, 0]
+        rec[1] += nbytes
+        _PROG_BYTES[0] += nbytes
+        return _PROG_BYTES[0] > PROGRAM_CACHE_BYTES
+
+
+def release_programs():
+    """Drop every subset's compiled programs (they are rebuilt at the next
+    evaluation)."""
+    with _PROG_LOCK:
+        _prog_drain()
+        recs = list(_PROG_LRU.items())
+    for serial, rec in recs:
+        sub = rec[0]()
+        if sub is not None:
+            sub._drop_programs(block=True)
+        else:
+            _prog_forget(serial)
+
+
+def program_cache_bytes():
+    """The compiled programs' bytes currently kept (estimate)."""
+    with _PROG_LOCK:
+        _prog_drain()
+        return _PROG_BYTES[0]
 
 
 class SubsetSS:
@@ -2280,9 +2887,11 @@ class SubsetSS:
         self.serial = next(_SUBSET_SERIAL)
         self.rho = 0.0                  # stationary solves' residual (G6)
         self._stat = None
-        self._patterns = {}
         self._lock = threading.RLock()
         self._prefetch = {}
+        # every edge one state: the programs run on flat arrays
+        self.scalar = all(e.n == 1 for e in self.edge_ops)
+        self._pc = None                 # the compiled programs (``_progs``)
         # a directed cycle of internal rows (s_u < s_v < ... < s_u, every
         # internal row has zero offset): the region is empty, the value 0
         order = self._topo_order()
@@ -2309,12 +2918,35 @@ class SubsetSS:
         self._stat_downsets = self._downsets(self.free0)
 
     # ── structure helpers ─────────────────────────────────────────────
+    def _progs(self):
+        """The compiled-program caches (``_program``), created at the first
+        program (call with the lock held)."""
+        pc = self._pc
+        if pc is None:
+            pc = self._pc = _ProgCache(self)
+        return pc
+
+    def _drop_programs(self, block=False):
+        """Drop the compiled programs (the shared segments and events, the
+        programs and the active-edge memo); ``False`` when another thread
+        holds the subset (``block``: wait for it)."""
+        if not self._lock.acquire(blocking=block):
+            return False
+        try:
+            # under the subset's lock: a recompile in another thread charges
+            # only after this (no bytes of a new cache are forgotten)
+            self._pc = None
+            _prog_forget(self.serial)
+        finally:
+            self._lock.release()
+        return True
+
     def __getstate__(self):
         """Pickled for a spawned Phase J worker: the numeric geometry, the
         entry ops and (when already built) the stationary states; the lock,
         the τ-grid memos and the program cache are rebuilt there."""
         st = dict(self.__dict__)
-        for k in ('_lock', '_prefetch', '_patterns'):
+        for k in ('_lock', '_prefetch', '_pc'):
             st.pop(k, None)
         return st
 
@@ -2322,7 +2954,7 @@ class SubsetSS:
         self.__dict__.update(state)
         self._lock = threading.RLock()
         self._prefetch = {}
-        self._patterns = {}
+        self._pc = None
 
     def _topo_order(self):
         indeg = [len(p) for p in self.preds]
@@ -2365,21 +2997,7 @@ class SubsetSS:
     def _act(self, I, passed):
         """Active edges (increasing ids) of downset ``I`` once the slots in
         ``passed`` are behind (``None``: the stationary segment)."""
-        out = []
-        for k_, (t, h, _e, _i) in enumerate(self.edges):
-            if t[0] == 'v':
-                t_done = t[1] in I
-            else:
-                t_done = passed is not None and t[1] in passed
-            if not t_done:
-                continue
-            if h[0] == 'v':
-                h_done = h[1] in I
-            else:
-                h_done = passed is not None and h[1] in passed
-            if not h_done:
-                out.append(k_)
-        return tuple(out)
+        return _act_of(self.edges, I, passed)
 
     def _maximal(self, J):
         return [v for v in sorted(J) if not (self.succs[v] & J)]
@@ -2493,91 +3111,180 @@ class SubsetSS:
 
     # ── per-order programs ────────────────────────────────────────────
     def _program(self, pattern, finite_start):
+        """The program of one order of the external times: a tuple of
+        ``('event', _Event)``, ``('seg', _Segment)`` and a final
+        ``('empty', None)`` when the full downset is never reached.  Its
+        events and segments are shared with every other order of the subset
+        that reaches them (``_event``, ``_next_segment``), so a program is a
+        few references; the subset's share of the compiled programs is
+        charged to the program cache (``PROGRAM_CACHE_BYTES``)."""
         key = (pattern, finite_start)
         with self._lock:
-            prog = self._patterns.get(key)
+            pc = self._progs()
+            prog = pc.patterns.get(key)
             if prog is not None:
                 if isinstance(prog, BaseException):
                     raise prog          # a refusal: not rebuilt per call
                 return prog
-        try:
-            prog = self._build_program(pattern, finite_start)
-        except SSIneligible as exc:
-            with self._lock:
-                self._patterns[key] = exc
-            raise
-        with self._lock:
-            self._patterns[key] = prog
+            nb = [0]
+            try:
+                prog = self._build_program(pc, pattern, finite_start, nb)
+            except SSIneligible as exc:
+                pc.patterns[key] = exc
+                raise
+            finally:
+                # the active-edge memo serves one build (its segments keep
+                # their tuples)
+                pc.geo.actm = {}
+                if nb[0] and _prog_charge(self, nb[0]):
+                    pc.over = True
+            pc.patterns[key] = prog
         return prog
 
-    def _build_program(self, pattern, finite_start):
-        steps = []
-        if finite_start:
-            blocks = self._downsets(self.free0)
-            seg = self._segment(blocks, None, sorted(self.free0),
-                                ('tmin', self.serial, pattern))
-            steps.append(('seg', seg))
-            states = list(blocks)
-        else:
-            states = list(self._stat_downsets)
-        passed = set()
-        for j, group in enumerate(pattern):
-            before = frozenset(passed)
-            passed |= set(group)
-            after = frozenset(passed)
-            req = frozenset(v for v in range(self.m)
-                            if self.hi_slots[v] & after)
-            ends = [k_ for s in group for k_ in self.slot_heads[s]]
-            starts = [k_ for s in group for k_ in self.slot_tails[s]]
-            ev = []
-            kept = []
-            for I in states:
-                if not req <= I:
-                    continue
-                act_in = self._act(I, before)
-                act_out = self._act(I, after)
-                e_in = sorted(e for e in ends if e in act_in)
-                f = _Fire(self, act_in, e_in, sorted(starts), act_out)
-                ev.append((I, f))
-                kept.append(I)
-            steps.append(('event', ev))
-            if j + 1 == len(pattern):
-                states = kept
-                break
-            placeable = [v for v in range(self.m)
-                         if self.lo_slots[v] <= after
-                         and not (self.hi_slots[v] & after)]
-            blocks = self._closure(kept, placeable)
-            seg = self._segment(blocks, after, placeable,
-                                (self.serial, pattern, finite_start, j))
-            steps.append(('seg', seg))
-            states = blocks
-        if self.full not in states:
-            steps.append(('empty', None))
-        return steps
+    def _release_if_over(self):
+        """Drop this subset's programs when they were compiled over the
+        program cache's cap (``_prog_charge``)."""
+        pc = self._pc
+        if pc is not None and pc.over:
+            self._drop_programs(block=True)
 
-    def _segment(self, blocks, passed, placeable, key):
-        acts = [self._act(I, passed) for I in blocks]
+    def _build_program(self, pc, pattern, finite_start, nb):
+        """``nb[0]`` += the bytes newly compiled."""
+        steps = []
+        src = None                      # the stationary states
+        if finite_start:
+            src = pc.tmin_seg
+            if src is None:
+                blocks = self._downsets(self.free0)
+                src = pc.tmin_seg = self._segment(
+                    pc, blocks, None, sorted(self.free0))
+                nb[0] += src.nbytes()
+            steps.append(pc.step('seg', src))
+        if not pattern:
+            states = (src.blocks if src is not None
+                      else self._stat_downsets)
+            if self.full not in states:
+                steps.append(('empty', None))
+            return tuple(steps)
+        before = frozenset()
+        last = len(pattern) - 1
+        for j, group in enumerate(pattern):
+            after = before | frozenset(group)
+            rec = pc.events.get((src, after))
+            if rec is None:
+                ev = self._event(pc, src, before, after)
+                rec = pc.events[(src, after)] = [ev, None]
+                nb[0] += ev.nbytes()
+            ev = rec[0]
+            steps.append(pc.step('event', ev))
+            if j == last:
+                if ev.full is None:
+                    steps.append(('empty', None))
+                break
+            seg = rec[1]
+            if seg is None:
+                seg = rec[1] = self._next_segment(pc, ev, after, nb)
+            steps.append(pc.step('seg', seg))
+            src = seg
+            before = after
+        nb[0] += _PROG_BYTES_BASE + _PROG_BYTES_PER_STEP * len(steps)
+        return tuple(steps)
+
+    def _event(self, pc, src, before, after):
+        """The event passing the slots ``after - before`` from the source
+        ``src`` (a segment, or ``None``: the stationary states)."""
+        geo = pc.geo
+        states = src.blocks if src is not None else self._stat_downsets
+        req = frozenset(v for v in range(self.m)
+                        if self.hi_slots[v] & after)
+        kept, pos = [], []
+        for i, I in enumerate(states):
+            if req <= I:
+                kept.append(I)
+                pos.append(i)
+        try:
+            full = kept.index(self.full)
+        except ValueError:
+            full = None
+        ev = _Event(geo, tuple(kept), before, after, full)
+        if not self.scalar:
+            ev._fires = [_Fire(geo, *sp) for sp in ev.specs()]
+            return ev
+        # a state's firing contracts the edges ending at the passed slots
+        # that are active in it (their tail placed or passed: their head
+        # slot is passed only now), in increasing order, then opens the
+        # edges starting there (``_Event.specs``, without the active sets)
+        _av, cv, bv = geo.sval[:3]
+        ends, starts = geo.ends_starts(before, after)
+        ends = sorted(ends)
+        tails = geo.tails
+        opened = [bv[e] for e in starts]
+        rows = []
+        for I in kept:
+            row = [cv[e] for e in ends
+                   if (tails[e][1] in I if tails[e][0]
+                       else tails[e][1] in before)]
+            rows.append(row + opened)
+        w = max((len(r) for r in rows), default=0)
+        coef = np.array([r + [1.0] * (w - len(r)) for r in rows],
+                        dtype=self.model.dtype).reshape(len(rows), w)
+        ev.src = np.asarray(pos, dtype=np.intp)
+        ev.coef = coef
+        ev.acoef = np.abs(coef)
+        return ev
+
+    def _next_segment(self, pc, ev, after, nb):
+        """The segment after the (not last) event ``ev``: the downsets
+        reachable from its states by placing the vertices whose lower slots
+        are passed and upper ones are not; shared by every event that
+        reaches the same blocks with the same slots passed."""
+        placeable = [v for v in range(self.m)
+                     if self.lo_slots[v] <= after
+                     and not (self.hi_slots[v] & after)]
+        blocks = self._closure(list(ev.states), placeable)
+        skey = (tuple(blocks), after)
+        seg = pc.segs.get(skey)
+        if seg is None:
+            seg = pc.segs[skey] = self._segment(pc, blocks, after, placeable)
+            nb[0] += seg.nbytes()
+        if self.scalar:
+            ev.dst = np.asarray([seg.index[I] for I in ev.states],
+                                dtype=np.intp)
+            ev.D_next = seg.D
+            nb[0] += ev.dst.nbytes
+        return seg
+
+    def _segment(self, pc, blocks, passed, placeable):
+        geo = pc.geo
+        acts = geo.acts(blocks, passed)
         _check_transient(self, acts)
         index = {I: k for k, I in enumerate(blocks)}
-        trans = []
+        tI, tJ, tv = [], [], []
         pl = set(placeable)
         for kI, I in enumerate(blocks):
             for v in sorted(pl - I):
                 if not self.preds[v] <= I:
                     continue
-                J = I | {v}
-                kJ = index.get(J)
+                kJ = index.get(I | {v})
                 if kJ is None:
                     continue
-                f = _Fire(self, acts[kI], sorted(self.in_edges[v]),
-                          sorted(self.out_edges[v]), acts[kJ])
-                trans.append((kI, kJ, f))
+                tI.append(kI)
+                tJ.append(kJ)
+                tv.append(v)
+        tspec = (np.array(tI, dtype=np.intp), np.array(tJ, dtype=np.intp),
+                 np.array(tv, dtype=np.intp))
         depth = len(pl) + sum(
             self.edge_ops[k_].n - 1
             for k_, (t, h, _e, _i) in enumerate(self.edges)
             if (t[0] == 'v' and t[1] in pl) or (h[0] == 'v' and h[1] in pl))
-        return _Segment(self, blocks, acts, trans, key, depth)
+        # the dense-generator cache's key: the subset and the segment's
+        # content (slots passed, blocks as vertex bitmasks), the same when
+        # the programs are dropped and rebuilt (``_release_if_over``)
+        key = (self.serial,
+               -1 if passed is None else sum(1 << s_ for s_ in passed),
+               tuple(sum(1 << v for v in I) for I in blocks))
+        return _Segment(geo, blocks, acts, tspec, key, depth,
+                        scalar=self.scalar)
 
     # ── evaluation ────────────────────────────────────────────────────
     def _slot_values(self, free_vals):
@@ -2599,7 +3306,8 @@ class SubsetSS:
             else:
                 groups.append([i])
                 gv.append(vals[i])
-        return tuple(tuple(sorted(g)) for g in groups), gv
+        pat = tuple(tuple(sorted(g)) for g in groups)
+        return _PATTERNS.setdefault(pat, pat), gv
 
     def scalar_factor(self, free_vals, tie_ctx):
         """Product of the constant rows' factors; 0 when one is EMPTY."""
@@ -2644,11 +3352,13 @@ class SubsetSS:
         prog = self._checked_program(pattern, finite)
         _EST.steps, _EST.mag = imp, 0.0
         try:
-            x = self._run(prog, gv, finite, t_min)
+            x = (self._run_vec(prog, gv, finite, t_min) if self.scalar
+                 else self._run(prog, gv, finite, t_min))
             _EST.err = abs(scal) * _EST.mag * (
                 EST_UNIT * (1 + _EST.steps) + (0.0 if finite else self.rho))
         finally:
             _EST.steps = None
+            self._release_if_over()
         return scal * x
 
     def _checked_program(self, pattern, finite):
@@ -2658,6 +3368,59 @@ class SubsetSS:
             raise SSLateRefusal(
                 'segment_too_large',
                 f'a segment of this subset is too large ({exc})') from exc
+
+    def _stat_vector(self):
+        """The stationary states of a scalar subset stacked in
+        ``_stat_downsets`` order (a state the sweep left out, exactly 0:
+        0)."""
+        with self._lock:
+            pc = self._progs()
+            v = pc.statv
+            if v is None:
+                x = self.stationary()
+                v = np.zeros(len(self._stat_downsets), dtype=self.model.dtype)
+                for i, J in enumerate(self._stat_downsets):
+                    xJ = x.get(J)
+                    if xJ is not None:
+                        v[i] = xJ.reshape(-1)[0]
+                pc.statv = v
+            return v
+
+    def _run_vec(self, prog, gv, finite, t_min, upto=None):
+        """``_run`` of a scalar subset on stacked vectors (the events'
+        flat arrays): the same values.  With ``upto``: the stacked state
+        entering step ``upto`` (a segment)."""
+        dt = self.model.dtype
+        v = None if finite else self._stat_vector()
+        j = 0
+        prev = t_min if finite else None
+        last = len(prog) - 1
+        for i, (kind, data) in enumerate(prog):
+            if upto is not None and i == upto:
+                return v
+            if kind == 'seg':
+                L = gv[j] - prev
+                if L < 0:
+                    raise ValueError('state-space route: external times '
+                                     'before PHASE_J_T_MIN')
+                if v is None:           # the finite start: X = {∅: 1}
+                    v = np.zeros(data.D, dtype=dt)
+                    v[data.index[frozenset()]] = 1.0
+                if not (L == 0.0 or data.D == 0):
+                    v = data.action(v, L, dt)
+            elif kind == 'event':
+                if i == last or prog[i + 1][0] != 'seg':
+                    r = data.final(v)
+                    if r is None:
+                        return 0.0
+                    _EST.mag = r[1]
+                    return r[0]
+                v = data.forward(v, dt)
+                prev = gv[j]
+                j += 1
+            else:
+                return 0.0
+        return 0.0
 
     def _run(self, prog, gv, finite, t_min, upto=None):
         """Run a program; ``gv``: the event times.  With ``upto``: return
@@ -2693,6 +3456,190 @@ class SubsetSS:
         v = x.get(self.full)
         return 0.0 if v is None else v.item()
 
+    def evaluate_perms(self, points):
+        """``(values, error estimates)`` (WITHOUT prefactor) of a scalar
+        subset at the ``(free_vals, tie_ctx)`` points of one call (its Wick
+        permutations), each as ``evaluate`` computes it, the programs run
+        together: a state reached by the same events over the same lengths
+        is computed once, an event fires every state it serves at once
+        (elementwise: the same bits) and the segment actions of one segment
+        advance together (``_taylor_action_stack``: within a few ulp of one
+        by one).  A point the route refuses late gets a ``_Refused`` value
+        (every point is redone by ``evaluate`` when a shared step is
+        refused)."""
+        n = len(points)
+        vals = [0.0] * n
+        errs = [0.0] * n
+        if self.empty or any(e.kind == 'zero' for e in self.edge_ops) or any(
+                r[4].kind == 'zero' for r in self.const_rows):
+            return vals, errs
+        late = _late_errors()
+        jobs = []
+        for i, (fv, tc) in enumerate(points):
+            _EST.steps = 0
+            try:
+                scal = self.scalar_factor(fv, tc)
+                imp = len(self.const_rows) + _EST.steps
+            finally:
+                _EST.steps = None
+            if scal == 0:
+                continue
+            if self.m == 0:
+                vals[i] = scal
+                errs[i] = EST_UNIT * abs(scal) * (1 + imp)
+                continue
+            sv = self._slot_values(fv)
+            if not all(math.isfinite(v) for v in sv):
+                raise ValueError('state-space route: external times must be '
+                                 f'finite, got {list(fv)}')
+            pattern, gv = self._pattern(sv)
+            try:
+                prog = self._checked_program(pattern, False)
+            except late as exc:
+                vals[i] = _Refused(_late_reason(exc), _late_detail(exc))
+                continue
+            jobs.append((i, prog, gv, pattern, scal, imp))
+        if not jobs:
+            self._release_if_over()
+            return vals, errs
+        try:
+            self._run_perms(jobs, vals, errs)
+        except late:
+            for (i, _p, _g, _pt, _s, _imp) in jobs:
+                fv, tc = points[i]
+                try:
+                    vals[i] = self.evaluate(fv, tc)
+                    errs[i] = _EST.err
+                except late as exc:
+                    vals[i] = _Refused(_late_reason(exc), _late_detail(exc))
+                    errs[i] = 0.0
+        finally:
+            _EST.steps = None
+            self._release_if_over()
+        return vals, errs
+
+    def _run_perms(self, jobs, vals, errs):
+        """``evaluate_perms``' shared run: a trie over the points' event
+        sequences and segment lengths (``_run_vec`` per point otherwise)."""
+        dt = self.model.dtype
+        nodes = {(): (self._stat_vector(), 0)}  # key -> (state, steps)
+        cur = {}
+        live = jobs
+        d = 0
+        while live:
+            by_ev = {}
+            nxt = []
+            for job in live:
+                i, prog, gv, pat, scal, imp = job
+                kind, ev = prog[2 * d]
+                pk = cur.get(i, ())
+                if 2 * d == len(prog) - 1 or prog[2 * d + 1][0] != 'seg':
+                    state, st = nodes[pk]
+                    r = ev.final(state)
+                    if r is None:
+                        vals[i] = scal * 0.0
+                        errs[i] = 0.0
+                    else:
+                        vals[i] = scal * r[0]
+                        errs[i] = abs(scal) * r[1] * (
+                            EST_UNIT * (1 + imp + st) + self.rho)
+                    continue
+                ck = pk + (pat[d],)
+                kids = by_ev.setdefault(ev, {})
+                if ck not in kids:
+                    kids[ck] = pk
+                cur[i] = ck
+                nxt.append(job)
+            for ev, kids in by_ev.items():
+                keys = list(kids)
+                if len(keys) == 1:
+                    st = nodes[kids[keys[0]]]
+                    nodes[keys[0]] = (ev.forward(st[0], dt), st[1])
+                    continue
+                V = np.column_stack([nodes[kids[k]][0] for k in keys])
+                NV = ev.forward_cols(V, dt)
+                for c, k in enumerate(keys):
+                    nodes[k] = (NV[:, c].copy(), nodes[kids[k]][1])
+            by_seg = {}
+            for job in nxt:
+                i, prog, gv, _pat = job[:4]
+                seg = prog[2 * d + 1][1]
+                L = gv[d + 1] - gv[d]
+                if L < 0:
+                    raise ValueError('state-space route: external times '
+                                     'before PHASE_J_T_MIN')
+                k1 = cur[i]
+                k2 = k1 + (L,)
+                kids = by_seg.setdefault(seg, {})
+                if k2 not in kids:
+                    kids[k2] = (k1, L)
+                cur[i] = k2
+            self._segment_actions(by_seg, nodes, dt)
+            live = nxt
+            d += 1
+
+    @staticmethod
+    def _segment_actions(by_seg, nodes, dt):
+        """The segment actions of one level of ``_run_perms``: ``by_seg``
+        = ``{segment: {new key: (state key, length)}}``.  A column on its
+        segment's dense trace-shifted Taylor route joins the columns with
+        the same step count ``s`` of every segment of the level (one stacked
+        product per term, ``_taylor_action_stack``); a column alone takes
+        ``_taylor_action`` (the same bits as ``action``), a stiff or
+        matrix-free one ``action``."""
+        groups = {}                     # s -> {seg: (A, mu, dn, cols)}
+        for seg, kids in by_seg.items():
+            dense = None
+            for key, (k1, L) in kids.items():
+                v, st = nodes[k1]
+                if L == 0.0 or seg.D == 0:
+                    nodes[key] = (v, st)
+                    continue
+                if seg.D <= OP_DENSE_MAX:
+                    if dense is None:
+                        G, A, mu, dn = seg.dense(dt)
+                        lim = (TAYLOR_S_MAX_SCHUR if seg.unitary else
+                               TAYLOR_S_MAX_GRADED if seg.graded()
+                               else TAYLOR_S_MAX)
+                        dense = (A, mu, dn, lim)
+                    A, mu, dn, lim = dense
+                    m, s = _taylor_params(dn, L)
+                    if not ((s > lim and seg.D <= TRI_DENSE_MAX)
+                            or s > TAYLOR_S_HARD):
+                        if m == 0:
+                            nodes[key] = (v * np.exp(L * mu) if mu != 0
+                                          else v.copy(), st)
+                            continue
+                        rec = groups.setdefault(s, {}).get(seg)
+                        if rec is None:
+                            rec = groups[s][seg] = (A, mu, dn, [])
+                        rec[3].append((key, v, L, m, st))
+                        continue
+                _EST.steps = 0
+                try:
+                    out = seg.action(v, L, dt)
+                    nodes[key] = (out, st + _EST.steps)
+                finally:
+                    _EST.steps = None
+        for s, segs in groups.items():
+            ncol = sum(len(r[3]) for r in segs.values())
+            if ncol == 1:
+                (seg, (A, mu, dn, cols)), = segs.items()
+                key, v, L, _m, st = cols[0]
+                out = _taylor_action(lambda y, A=A: A @ y, mu, dn, v, L,
+                                     seg.min_terms)
+                nodes[key] = (out, st + s)
+                continue
+            ys = _taylor_action_stack(
+                [(A, mu, seg.min_terms, [(v, L, m) for (_k, v, L, m, _st)
+                                         in cols])
+                 for seg, (A, mu, dn, cols) in segs.items()], s, dt)
+            q = 0
+            for seg, (A, mu, dn, cols) in segs.items():
+                for (key, _v, _L, _m, st) in cols:
+                    nodes[key] = (ys[q], st + s)
+                    q += 1
+
     def evaluate_many(self, points, t_min=float('-inf'), errors=None):
         """Values (without prefactor) at many ``(free_vals, tie_ctx)``
         points.  Points sharing the order of the external times share the
@@ -2706,6 +3653,7 @@ class SubsetSS:
             return self._evaluate_many(points, t_min, errors)
         finally:
             _EST.steps = None
+            self._release_if_over()
 
     def _evaluate_many(self, points, t_min, errors):
         late = _late_errors()
@@ -2751,7 +3699,10 @@ class SubsetSS:
                 for (i, gv, scal, imp) in items:
                     _EST.steps, _EST.mag = imp, 0.0
                     try:
-                        out[i] = scal * self._run(prog, gv, finite, t_min)
+                        out[i] = scal * (
+                            self._run_vec(prog, gv, finite, t_min)
+                            if self.scalar
+                            else self._run(prog, gv, finite, t_min))
                     except late as exc:
                         out[i] = _Refused(_late_reason(exc), _late_detail(exc))
                         continue
@@ -2768,18 +3719,25 @@ class SubsetSS:
                 pre.setdefault(lens[:-1], []).append((i, gv, scal, lens[-1],
                                                       imp))
             seg = prog[last][1]
-            ev_last = [(I, f) for I, f in prog[last + 1][1]
-                       if I == self.full]
+            ev_end = prog[last + 1][1]
+            ev_last = ([] if self.scalar else
+                       [(I, f) for I, f in ev_end if I == self.full])
             for _k, its in pre.items():
                 _EST.steps, _EST.mag = 0, 0.0
                 try:
-                    x0 = self._run(prog, its[0][1], False, t_min, upto=last)
+                    if self.scalar:
+                        v = self._run_vec(prog, its[0][1], False, t_min,
+                                          upto=last)
+                    else:
+                        x0 = self._run(prog, its[0][1], False, t_min,
+                                       upto=last)
                 except late as exc:
                     for it in its:
                         out[it[0]] = _Refused(_late_reason(exc), _late_detail(exc))
                     continue
                 its = sorted(its, key=lambda it: it[3])
-                v = seg.stack(x0, dt)
+                if not self.scalar:
+                    v = seg.stack(x0, dt)
                 cur = 0.0
                 v0 = v
                 refused = None
@@ -2799,7 +3757,11 @@ class SubsetSS:
                         cur = L_last
                     nx = 0.0
                     mag = 0.0
-                    if ev_last:
+                    if self.scalar:
+                        r = ev_end.final(v)
+                        if r is not None:
+                            nx, mag = r
+                    elif ev_last:
                         I, f = ev_last[0]
                         k = seg.index.get(I)
                         if k is not None:
@@ -3437,7 +4399,22 @@ def subset_maker(*, propagator_data, num_params, pi_ri, plain_edges,
                     pole_tuples=None, integrand=fc,
                     row_kinds=row_kinds, tie_ctx=_tie_ctx)
             return val
+        def _batch(points):
+            """``[_contrib(fv, None, tc) for fv, tc in points]`` for the
+            points of one call (``_light.diagram_sum``), or ``None`` when
+            they are not taken together (``_batch_ok``)."""
+            if theta0_empty or not _batch_ok(sub, points):
+                return None
+            try:
+                vals = _subset_values(sub, pref, points)
+            except _late_errors():
+                return None
+            for q, v in enumerate(vals):
+                if v is None:           # refused late: alone, with fallback
+                    vals[q] = _contrib(points[q][0], None, points[q][1])
+            return vals
         _contrib.ss_subset = sub
+        _contrib.batch = _batch
         # C0 output (``daedalus.api.me_output``): what the closure multiplies the
         # subset integral by, and whether it is pruned to 0
         _contrib.ss_prefactor = pref
@@ -3533,6 +4510,43 @@ def _subset_value(sub, pref, free_vals, tie_ctx, t_min):
     C['ss_estimated'] = C.get('ss_estimated', 0) + 1
     C['ss_err_abs_sum'] = C.get('ss_err_abs_sum', 0) + abs(pref) * err
     return val
+
+
+def _subset_values(sub, pref, points):
+    """``_subset_value`` at the points of one call (the Wick permutations:
+    ``SubsetSS.evaluate_perms``), counted the same; a point refused late or
+    non-finite is ``None`` (the caller evaluates it alone, with its
+    fallback)."""
+    _FI().growth_guard('a state-space subset evaluation')
+    vals, errs = sub.evaluate_perms(points)
+    C = _counters()
+    out = []
+    for v, e in zip(vals, errs):
+        if isinstance(v, _Refused):
+            out.append(None)
+            continue
+        val = complex(pref * v)
+        if not (math.isfinite(val.real) and math.isfinite(val.imag)):
+            out.append(None)
+            continue
+        C['ss_evals'] = C.get('ss_evals', 0) + 1
+        C['ss_estimated'] = C.get('ss_estimated', 0) + 1
+        C['ss_err_abs_sum'] = C.get('ss_err_abs_sum', 0) + abs(pref) * e
+        out.append(val)
+    return out
+
+
+def _batch_ok(sub, points):
+    """Whether ``points`` of one call take ``_subset_values``: a scalar
+    subset, enough points (``PERM_BATCH_MIN``), no τ-grid prefetch, no
+    subset hook and no finite lower time bound."""
+    if not PERM_BATCH_MIN or len(points) < PERM_BATCH_MIN or not sub.scalar:
+        return False
+    if getattr(_PREFETCH, 'grid', None) is not None:
+        return False
+    if _FI()._SUBSET_HOOK is not None:
+        return False
+    return all(_t_min_frame(fv, tc) == float('-inf') for fv, tc in points)
 
 
 def _pole_plan_fits(modes):
@@ -3757,9 +4771,9 @@ PREFETCH_BYTES_PER_POINT = 24
 
 
 def diagram_estimate(typed_diagram, propagator_data, num_params, has_delta,
-                     n_tau=1, n_perm=1):
+                     n_tau=1, n_perm=1, k=None):
     """Upper bound (bytes) of what the route holds for one diagram (item
-    35's pre-pass): ``(stationary, transient)``.
+    35's pre-pass): ``(stationary, transient, programs)``.
 
     The diagram DAG (prediagram edges ``u -> v``: ``Δt = t_v - t_u``; the
     leaves, the external times, are its sinks) is rebuilt as Phase J builds
@@ -3784,8 +4798,16 @@ def diagram_estimate(typed_diagram, propagator_data, num_params, has_delta,
     the uncontracted DAG.  ``transient``: one segment system at a time, at
     most ``D = sum b(I)`` over all downsets of a subset (``6 D`` vectors
     plus the dense ``2 D^2`` generator, ``D`` capped at ``OP_DENSE_MAX``).
-    ``has_delta(pi, ri)``: whether the entry has a δ part (the pre-pass's
-    own test).  ``None`` when the diagram is not covered."""
+    ``programs``: at ``k >= 3`` (``k``, or the ``n_perm = k!`` Wick
+    permutations), the compiled per-ordering programs of each subset
+    (``SubsetSS._program``), ``PROGRAM_BYTES_PER_DOWNSET x k`` bytes per
+    downset of its DAG (measured at k = 3..5: 500-1500 bytes per downset,
+    growing with k); the run holds their sum, at most
+    ``PROGRAM_CACHE_BYTES`` plus one diagram's
+    (``final_integral.estimate_modesum_plans``).  At
+    ``k <= 2`` a subset has at most three orderings, a few segments: not
+    counted.  ``has_delta(pi, ri)``: whether the entry has a δ part (the
+    pre-pass's own test).  ``None`` when the diagram is not covered."""
     model, _why = realization_for(propagator_data, num_params)
     if model is None:
         return None
@@ -3794,13 +4816,24 @@ def diagram_estimate(typed_diagram, propagator_data, num_params, has_delta,
     if layouts is None:
         return None
     item = 8 if model.is_real else 16
-    stat = trans = 0
+    if k is None:
+        k = 1
+        while math.factorial(k) < n_perm:
+            k += 1
+    stat = trans = prog = 0
     for (nv, leaf_mask, edges, mult) in layouts:
-        s_, t_ = _layout_estimate(nv, leaf_mask, edges, item, n_tau, n_perm)
+        s_, t_, n_ds = _layout_estimate(nv, leaf_mask, edges, item, n_tau,
+                                        n_perm)
         stat += mult * s_
         trans = max(trans, t_)
-    return stat, trans
+        if k >= 3:
+            prog += mult * n_ds * PROGRAM_BYTES_PER_DOWNSET * k
+    return stat, trans, prog
 
+
+#: the pre-pass's compiled-program bytes per downset of a subset's DAG and
+#: per external time (``diagram_estimate``)
+PROGRAM_BYTES_PER_DOWNSET = 500
 
 #: placements of a diagram's kernel slots enumerated by the pre-pass before
 #: it charges every slot-capable line as a kernel line in one layout
@@ -4013,8 +5046,9 @@ def _line_layouts(typed_diagram, model, propagator_data, num_params,
 
 
 def _layout_estimate(nv, leaf_mask, edges, item, n_tau, n_perm):
-    """``(stationary, transient)`` bytes of one layout over its δ-subsets
-    (``diagram_estimate``)."""
+    """``(stationary, transient, downsets)`` of one layout over its
+    δ-subsets (``diagram_estimate``): bytes, bytes, and the downsets of the
+    subsets' DAGs summed (unweighted: the compiled programs' size)."""
     ckey = (nv, leaf_mask, edges, item, n_tau, n_perm)
     hit = _EST_CACHE.get(ckey)
     if hit is not None:
@@ -4035,27 +5069,34 @@ def _layout_estimate(nv, leaf_mask, edges, item, n_tau, n_perm):
             or len(didx) > PREPASS_MAX_DELTA_EDGES):
         if cheap_stat * item <= PREPASS_CHEAP_BYTES:
             stat_sum, full_sum = cheap_stat, (2 ** nv) * prod_n
+            # the programs' count, exactly at k >= 3 (where they are
+            # charged): few internal downsets in this branch
+            n_ds = (_downset_count(nv, leaf_mask, edges) if n_perm >= 6
+                    else 2 ** nv)
         else:
-            stat_sum, full_sum = _downset_sums(
-                nv, leaf_mask, [(u, v, max(n, 1)) for (u, v, n, _d) in edges])
+            stat_sum, full_sum, n_ds = _downset_sums(
+                nv, leaf_mask, [(u, v, max(n, 1)) for (u, v, n, _d) in edges],
+                count=True)
         D = full_sum
         Dd = min(D, OP_DENSE_MAX)
         out = (n_sub_built * (stat_sum * item + prefetch),
-               6 * D * item + 2 * Dd * Dd * item)
+               6 * D * item + 2 * Dd * Dd * item, n_sub_built * n_ds)
     else:
         stat = 0
         Dmax = 0
+        n_ds = 0
         for bits in range(n_sub):
             delta = {didx[j] for j in range(len(didx)) if bits >> j & 1}
             red = _contract(nv, leaf_mask, edges, delta)
             if red is None:
                 continue                # a stateless line kept smooth
             nv2, lm2, e2 = red
-            s_sum, f_sum = _downset_sums(nv2, lm2, e2)
+            s_sum, f_sum, c_ = _downset_sums(nv2, lm2, e2, count=True)
             stat += s_sum * item + prefetch
             Dmax = max(Dmax, f_sum)
+            n_ds += c_
         Dd = min(Dmax, OP_DENSE_MAX)
-        out = (stat, 6 * Dmax * item + 2 * Dd * Dd * item)
+        out = (stat, 6 * Dmax * item + 2 * Dd * Dd * item, n_ds)
     if len(_EST_CACHE) > 4096:
         _EST_CACHE.clear()
     _EST_CACHE[ckey] = out
@@ -4136,10 +5177,11 @@ def _find_cycle(nodes, succ):
     return None
 
 
-def _downset_sums(nv, leaf_mask, edges):
+def _downset_sums(nv, leaf_mask, edges, count=False):
     """``(sum b(I) over the downsets without a leaf, sum b(I) over all
     downsets)`` of the DAG (``edges``: ``(u, v, n_e)``), enumerated up to
-    ``PREPASS_MAX_DOWNSETS`` (beyond: ``2^nv x prod n_e``)."""
+    ``PREPASS_MAX_DOWNSETS`` (beyond: ``2^nv x prod n_e``); with ``count``
+    also the number of downsets (beyond: ``2^nv``)."""
     preds = [0] * nv
     for (u, v, _n) in edges:
         preds[v] |= 1 << u
@@ -4160,7 +5202,8 @@ def _downset_sums(nv, leaf_mask, edges):
                         blk = 1
                         for (_u, _v, n) in edges:
                             blk *= n
-                        return (2 ** nv) * blk, (2 ** nv) * blk
+                        out = ((2 ** nv) * blk, (2 ** nv) * blk)
+                        return out + (2 ** nv,) if count else out
         frontier = nxt
     stat = full = 0
     for I in seen:
@@ -4171,7 +5214,39 @@ def _downset_sums(nv, leaf_mask, edges):
         full += sz
         if not I & leaf_mask:
             stat += sz
-    return stat, full
+    return (stat, full, len(seen)) if count else (stat, full)
+
+
+def _downset_count(nv, leaf_mask, edges):
+    """The number of downsets of the DAG (``edges``: ``(u, v, ...)``; the
+    leaves in ``leaf_mask`` are sinks): each downset of the other vertices
+    ``I`` with every subset of the leaves whose predecessors are all in
+    ``I``.  ``2^nv`` beyond ``PREPASS_MAX_DOWNSETS`` internal downsets."""
+    preds = [0] * nv
+    for e in edges:
+        preds[e[1]] |= 1 << e[0]
+    inner = [v for v in range(nv) if not (leaf_mask >> v) & 1]
+    leaves = [preds[v] for v in range(nv) if (leaf_mask >> v) & 1]
+    seen = {0}
+    frontier = [0]
+    while frontier:
+        nxt = []
+        for I in frontier:
+            for v in inner:
+                b = 1 << v
+                if I & b or (preds[v] & ~I):
+                    continue
+                J = I | b
+                if J not in seen:
+                    seen.add(J)
+                    nxt.append(J)
+                    if len(seen) > PREPASS_MAX_DOWNSETS:
+                        return 2 ** nv
+        frontier = nxt
+    n = 0
+    for I in seen:
+        n += 1 << sum(1 for p in leaves if not p & ~I)
+    return n
 
 
 _EST_CACHE = {}

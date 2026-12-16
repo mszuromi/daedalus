@@ -8089,6 +8089,13 @@ def integrate_diagram(
         _dc['n_ext'] = _k
         _dc['loop_number'] = loop_number
 
+    # the state-space closures that evaluate all the permutations of one
+    # call at once (``statespace.SubsetSS.evaluate_perms``; ``None``: one
+    # by one)
+    _batches = [getattr(c, 'batch', None) for c in subset_contributions]
+    if not any(b is not None for b in _batches):
+        _batches = None
+
     def contribution(*ext_time_values):
         if len(ext_time_values) != len(ext_time_vars):
             raise ValueError(
@@ -8140,7 +8147,8 @@ def integrate_diagram(
             return diagram_sum(
                 _perms, _k, origin_leaf_idx, free_ext_idx, _comp,
                 ext_time_values, len(subset_contributions),
-                lambda j, fv, tc: subset_contributions[j](fv, None, tc))
+                lambda j, fv, tc: subset_contributions[j](fv, None, tc),
+                _batches)
         _call_serial = _next_hook_call_serial()
         _raw_times = tuple(ext_time_values)
         total = 0.0 + 0.0j
@@ -12054,7 +12062,7 @@ def _prefactor_exact_zero(cp, num_params):
 
 def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
                            prune=None, prefactors=None, budget_bytes=None,
-                           ss_estimate=None):
+                           ss_estimate=None, ss_program_cap=None):
     r"""Estimate of the pole tuples the modesum plans of ``typed_diagrams``
     will hold (the memory pre-pass), without integrating anything: an
     upper bound on the per-diagram route for propagator edges (not for
@@ -12080,14 +12088,18 @@ def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
     (the diagram index with its per-edge ``(n_e, n_all, has_delta)``), or
     ``None`` when the propagator has no usable pole data.
 
-    ``ss_estimate(td, has_delta)`` -> ``(stationary, transient)`` bytes
-    or ``None`` (``statespace.diagram_estimate``): a diagram the
-    state-space route takes is charged that estimate instead of its pole
-    tuples when it is the smaller of the two (``ss_diagrams``, ``ss_bytes``:
-    the stationary states summed, in ``bytes``; ``ss_transient_bytes``: the
-    largest segment working set, reported only: one segment at a time, each
-    checked before it is built); ``tuples`` counts the diagrams charged
-    their pole tuples."""
+    ``ss_estimate(td, has_delta)`` -> ``(stationary, transient[,
+    programs])`` bytes or ``None`` (``statespace.diagram_estimate``): a
+    diagram the state-space route takes is charged that estimate instead of
+    its pole tuples when it is the smaller of the two (``ss_diagrams``,
+    ``ss_bytes``: the stationary states summed, in ``bytes``;
+    ``ss_transient_bytes``: the largest segment working set, reported only:
+    one segment at a time, each checked before it is built);
+    ``ss_program_bytes``: the compiled per-ordering programs, in ``bytes``:
+    their sum, at most ``ss_program_cap`` (the program cache's cap: a run
+    holds no more) plus the largest diagram's (``ss_program_max_bytes``:
+    compiled over the cap before it is dropped); ``tuples`` counts the
+    diagrams charged their pole tuples."""
     if prune is None:
         prune = True
     try:
@@ -12129,6 +12141,7 @@ def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
 
     per_diagram = []            # (tuples, tuples_unpruned, per-edge, ss)
     delta_rec = []              # may give shot-noise δ records
+    progs = []                  # compiled programs (the route takes it)
     for td in typed_diagrams:
         per = []
         pidx = td.propagator_indices
@@ -12152,8 +12165,13 @@ def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
         t = math.prod((1 + n) if dl else n for (n, _a, dl) in per)
         tf = math.prod((1 + a) if dl else a for (_n, a, dl) in per)
         ss = None
+        prog_d = 0
         if ss_estimate is not None:
             est_ss = ss_estimate(td, lambda pi_, ri_: counts(pi_, ri_)[2])
+            # the route takes the diagram whichever estimate is charged
+            # for its states: its programs are held either way
+            if est_ss is not None and len(est_ss) > 2:
+                prog_d = est_ss[2]
             # the cheaper engine: a subset whose stationary states do not
             # fit declines to the pole route when its plan does
             # (``statespace._pole_plan_fits``)
@@ -12161,6 +12179,7 @@ def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
                     est_ss[0] <= t * PLAN_BYTES_PER_TUPLE):
                 ss = est_ss
         per_diagram.append((t, tf, per, ss))
+        progs.append(prog_d)
 
     def _bytes(rec):
         t, _tf, _per, ss = rec
@@ -12187,8 +12206,10 @@ def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
                     memo[key] = zero
             if zero:
                 per_diagram[i] = (0, 0, per_diagram[i][2], None)
+                progs[i] = 0
     total = total_full = 0
     ss_n = ss_stat = ss_trans = 0
+    ss_prog, ss_prog_max = sum(progs), max(progs, default=0)
     worst = None
     max_diag = 0
     delta_bytes = 0
@@ -12220,9 +12241,12 @@ def estimate_modesum_plans(typed_diagrams, propagator_data, num_params=None,
         # the transient term (one segment system at a time) is reported, not
         # added: it is not held across subsets, and each segment is checked
         # against the budget before it is built (``_check_transient``)
+        prog = (min(ss_prog, ss_program_cap + ss_prog_max)
+                if ss_program_cap is not None else ss_prog)
         out.update(ss_diagrams=ss_n, ss_bytes=ss_stat,
                    ss_transient_bytes=ss_trans,
-                   bytes=out['bytes'] + ss_stat)
+                   ss_program_bytes=prog, ss_program_max_bytes=ss_prog_max,
+                   bytes=out['bytes'] + ss_stat + prog)
     return out
 
 
