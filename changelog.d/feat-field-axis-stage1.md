@@ -51,4 +51,5 @@ With the drive on every component, the field axis:
 The new tests in `tests/test_field_axis.py` compare the two paths at k = 2, `ell <= 1`. The models are a
 non-symmetric two-field realization, a rotation (complex eigenvalues), a Jordan block at the saddle (defective), and
 two fields with coloured, correlated noise (four states, a double eigenvalue). k = 3 is tested at points: tree level
-in the default suite, one loop in the slow suite.
+on the rotation, and one loop on the Jordan-block model, whose typed reference stays under 0.5 GB. All of these run
+in the default suite.

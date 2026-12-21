@@ -1,8 +1,8 @@
 """Field-axis evaluation (``engine/integration/time_domain/field_axis.py``)
 against the typed path (``compute_cumulants``) on small multi-field models.
 
-Each model is evaluated both ways at k=2, ell<=1 (and k=3 at points on one
-model).  The field axis integrates every untyped prediagram once, with the
+Each model is evaluated both ways at k=2, ell<=1 (and k=3 at points: tree
+level on the complex model, one loop on the defective one).  The field axis integrates every untyped prediagram once, with the
 propagator matrix on each edge (realization state) and the summed vertex
 tensors on each vertex; the typed path integrates every typed diagram.  The
 two must agree per loop order to 1e-12 relative.  The models are chosen so
@@ -135,12 +135,17 @@ def test_k3_tree_points_match_typed():
              k=3, points=pts)
 
 
-@pytest.mark.slow
-def test_k3_one_loop_points_match_typed():
-    # ~5 min, almost all of it the typed reference
+@pytest.mark.parametrize('ext', [
+    [('dx', 1), ('dy', 1), ('dy', 1)],
+    [('dx', 1), ('dx', 1), ('dx', 1)],      # repeated external field
+])
+def test_k3_one_loop_points_match_typed(ext):
+    # The defective model keeps the typed reference small (G_yx = 0, y* = 0,
+    # one vertex per field): ~4 s and < 0.5 GB.  A full two-field model
+    # (model_complex) needs > 6 GB of Phase J memory for the typed path at
+    # k=3, ell=1, more than a 16 GB machine's default budget.
     pts = [(0.0, 0.4, -0.3), (0.0, 0.0, 0.7)]
-    _compare(model_complex(), [('dx', 1), ('dx', 1), ('dy', 1)], max_ell=1,
-             k=3, points=pts)
+    _compare(model_defective(), ext, max_ell=1, k=3, points=pts)
 
 
 def test_ksum_solve_is_exact_back_substitution():
