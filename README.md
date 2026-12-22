@@ -1,11 +1,65 @@
 # Daedalus
 
-A model-agnostic framework for computing stationary statistics of Itô stochastic
-differential equations. The framework performs automated evaluation of Feynman diagrams
-for perturbative MSR–JD (Martin–Siggia–Rose–Janssen–De Dominicis) field theories, built
-on SageMath. Given an SDE/SPDE written as an MSR–JD action, it computes the mean field,
-multi-point cumulants, and loop corrections (action → diagram enumeration → causal
-integration). The notebook front-end is the `daedalus` module, imported as `dd`.
+**Automated loop corrections for stochastic dynamics.** Write a model as stochastic differential
+equations, a point process, or a stochastic PDE; Daedalus returns its stationary mean,
+correlation functions and higher cumulants, at tree level and with one, two or more loop
+corrections, as functions of time lag (and space). It builds the Martin–Siggia–Rose–Janssen–De
+Dominicis (MSRJD) action, enumerates the Feynman diagrams and evaluates every diagram's time
+integral exactly, with no hand derivation. It is built on [SageMath](https://www.sagemath.org/).
+
+```python
+from daedalus.api import compute_cumulants
+from daedalus.api.noise import Gaussian
+from daedalus.api.sde import SDE
+
+m = (SDE('quartic OU')
+     .parameter('mu', default=1.0).parameter('eps', default=0.02).parameter('D', default=1.0)
+     .field('x')
+     .drift('x', '-mu*x - eps*x^3')
+     .noise('xi', Gaussian(var='2*D'), into={'x': 1}))
+res = compute_cumulants(m, k=2, max_ell=1, external_fields=['x', 'x'])
+```
+
+`compute_cumulants` and `dd.run` take the `SDE` object itself or its built model dict (`m.build()`).
+
+## Why
+
+Linear-noise and Gaussian approximations describe fluctuations about a fixed point by linearizing
+the dynamics. Nonlinearity, non-Gaussian noise (shot noise, jumps, spikes) and their interplay show
+up first in the **loop corrections**: shifted means, changed variances and time scales, and nonzero
+higher cumulants. Computing them by hand means enumerating diagrams and doing nested time integrals
+for each model. Daedalus does both automatically, and the integrals are done in closed form (as
+matrix computations on the state-space form of the propagator), so a result is exact for its loop
+order and can be pushed to two or three loops where the diagrams allow.
+
+## What it does
+
+- **Models from equations.** `SDE(...).field().drift().noise()` derives the action and the
+  mean-field equations from the stochastic equations (Itô, Stratonovich or Marcus); populations with
+  indexed parameters, named functions, convolution kernels and general linear operators
+  (`(tau*Dt + 1)*v`) are part of the syntax, and equations can be typed as in a paper
+  (`dx = -mu*x dt + s dW`). The action can also be written by hand. Chemical reactions and other
+  jump processes have their own builder (`dd.JumpProcess`), checked against an exact master equation.
+- **Point processes** with any conditional intensity (`.point_process('n', rate)`), including
+  intensities that filter their own spike train (nonlinear Hawkes processes), mixed with
+  continuous fields, plus a simulator of the same model (`SDE.simulate`).
+- **A noise library** of 16 source types, 20 jump laws and named composites (Gaussian, Poisson,
+  compound Poisson, gamma, inverse-Gaussian, variance-gamma, NIG, CGMY, Meixner, Skellam, ...),
+  each with its cumulant generating function and, for most, an exact sampler.
+- **Delays and kernels:** hard delays `x(t - d)` (exact tree, Padé loops with an automatically
+  chosen order), distributed delays and any rational kernel, also inside nonlinear terms.
+- **Outputs:** cumulants of any order `k`; `C(τ)` at any lag, spectra and kernel integrals in
+  closed form; shot-noise δ components reported separately; loop corrections as exact rational
+  functions of the parameters (`dd.symbolic_cumulant`); whole covariance matrices with parameter
+  derivatives; switch-on transients.
+- **Resummation** (opt-in) where the plain loop series diverges: a self-consistent Gaussian
+  closure and a screened series.
+- **Spatial fields** (stochastic PDEs such as Allen–Cahn and reaction–diffusion) in one to three
+  dimensions.
+- **A model report** before any heavy computation (`--dry-run`): which checks the model passes,
+  an estimate of the loop-expansion parameter, and warnings when a result would be unreliable.
+
+Every example notebook compares the result with an independent simulation.
 
 ---
 
@@ -19,12 +73,84 @@ git clone https://github.com/mszuromi/daedalus.git
 cd daedalus
 conda env create -f environment.yml     # or:  mamba env create -f environment.yml   (faster)
 conda activate daedalus
-jupyter lab                             # then open notebooks/model_builder_tutorial.ipynb
 ```
 
 [`environment.yml`](https://github.com/mszuromi/daedalus/blob/main/environment.yml) pulls SageMath 10.9 and the extras from conda-forge —
-that is the entire setup. The sections below explain each step, give a non-conda alternative,
-and list tested versions.
+that is the entire setup. Then, from the repository root, the connected two-point function of
+a nonlinear Ornstein–Uhlenbeck process `dx = (-mu x - eps x^3) dt + sqrt(2D) dW`, tree level
+plus one loop:
+
+```bash
+python - <<'PY'
+from daedalus.api import compute_cumulants
+from daedalus.api.noise import Gaussian
+from daedalus.api.sde import SDE
+
+m = (SDE('OU quartic')
+     .parameter('mu', default=1.0, domain='positive')
+     .parameter('eps', default=0.02, domain='positive')
+     .parameter('D', default=1.0, domain='positive')
+     .field('x')
+     .drift('x', '-mu*x - eps*x^3')
+     .noise('xi', Gaussian(var='2*D'), into={'x': 1}))
+res = compute_cumulants(m, k=2, max_ell=1, external_fields=['x', 'x'], verbose=False)
+tree, loop = res['C_tau_by_ell'][0], res['C_tau_by_ell'][1]       # arrays over the lag grid; index 100 is lag 0
+print(f"C(0): tree {tree[100].real:.5f}, one-loop {loop[100].real:+.5f}, total {res['C_tau'][100].real:.5f}")
+PY
+```
+
+It prints `C(0): tree 1.00000, one-loop -0.06000, total 0.94000` in a few seconds: the one-loop
+term is the exact first-order correction `-3 eps D^2 / mu^3` to the stationary variance. (Inside
+the conda environment `python` is Sage's interpreter; with a native Sage install use
+`sage -python` and run from the repository root.)
+
+## Tutorials
+
+The tutorial series in [`notebooks/tutorials/`](https://github.com/mszuromi/daedalus/tree/main/notebooks/tutorials/) builds every model with the
+SDE / point-process front end. Each notebook is short, self-contained and ships executed.
+
+| | Tutorial | Covers |
+|---|---|---|
+| 00 | [Quick start](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/00_quick_start.ipynb) | one SDE end to end: tree, one and two loops, simulation, exact variance |
+| 01 | [The SDE front end](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/01_sde_front_end.ipynb) | fields, populations, functions, kernels, paper-style equations, Itô / Stratonovich / Marcus, `show()` and `check()` |
+| 02 | [The noise library](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/02_noise_library.ipynb) | every source, jump law and composite in a table; a Lévy-driven OU process vs its exact cumulants and a sampler |
+| 03 | [Point processes](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/03_point_processes.ipynb) | linear Hawkes (exact check), nonlinear Hawkes with loops vs `SDE.simulate`, δ components |
+| 04 | [Delays](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/04_delays.ipynb) | hard delays (exact tree, Padé loops, automatic order), distributed delays, a delay in a nonlinear term |
+| 05 | [Outputs](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/05_outputs.ipynb) | the result dict, `dd.cumulant` (spectra, kernel integrals, modes), `k = 3`, symbolic results, switch-on transients |
+| 06 | [Writing the action by hand](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/06_actions_by_hand.ipynb) | `TemporalModelBuilder`, how the SDE builder maps onto it, model files and `dd.run` |
+| 07 | [Spatial models](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/07_spatial.ipynb) | a stochastic PDE declared with the SDE front end; pointers to the spatial examples |
+
+[`notebooks/examples/`](https://github.com/mszuromi/daedalus/tree/main/notebooks/examples/) holds worked examples, one per capability, each with a
+from-scratch simulation overlay: white, colored and correlated noise, a nonlinear Hawkes process,
+delayed feedback, a delayed product nonlinearity, delayed-kernel point processes, a two-compartment
+neuron model, and spatial fields.
+
+## The noise library at a glance
+
+A noise source is a process with independent stationary increments, given by its cumulant
+generating function per unit time `K(θ)`; it enters the action as `-K(Σ c_x x̃)`. Only infinitely
+divisible laws with finite moments are offered. Full table with parameters and cumulant rates:
+[tutorial 02](https://github.com/mszuromi/daedalus/blob/main/notebooks/tutorials/02_noise_library.ipynb) and [`docs/noise_library.md`](https://github.com/mszuromi/daedalus/blob/main/docs/noise_library.md).
+
+| Kind | Members (`daedalus.api.noise`) |
+|---|---|
+| Sources | `Gaussian`, `GaussianVector` (correlated components), `Poisson`, `CompoundPoisson`, `GammaProcess`, `InverseGaussianProcess`, `VarianceGamma`, `NormalInverseGaussian`, `CGMY`, `TemperedStableSubordinator`, `Meixner`, `BilateralGamma`, `Skellam`, `NegativeBinomialProcess`, `Cumulants` (cumulant rates), `CGF` (any expression in `theta`) |
+| Jump laws (for `CompoundPoisson`) | `Dirac`, `Exponential`, `Gamma`, `GaussianJump`, `Laplace`, `Uniform`, `Bernoulli`, `Binomial`, `FinitePMF`, `Geometric`, `PoissonJump`, `NegativeBinomial`, `Logarithmic`, `DoubleExponential`, `AsymmetricLaplace`, `Hyperexponential`, `PhaseType`, `ChiSquared`, `LogNormal`, `Weibull` (the last two by their moments) |
+| Composites | `a + b` (sum of sources), `merton_jump_diffusion`, `kou_jump_diffusion`, `levy_driven_ou` |
+
+Parameters may depend on fields (state-dependent rates and jump sizes), and `source.sample(dt, n, rng)`
+draws exact increments for every source with a sampler (not `Cumulants` or `CGF`).
+
+## Capabilities and limits
+
+| | Supported | Limits |
+|---|---|---|
+| Expansion | loop expansion about a stable mean-field fixed point; any number of fields and populations | perturbative: needs a small loop parameter (the model report estimates it), or one of the opt-in resummations below; no barrier crossing between wells, no limit cycles |
+| Statistics | stationary cumulants of any order `k`; switch-on transients from a mean-field initial state | the practical size is set by the diagram count: e.g. `k = 2` up to three loops for one white-noise field, `k = 4` at two loops, `k = 6` at one loop |
+| Noise | Gaussian (white, colored, correlated; Itô, Stratonovich or Marcus), Poisson / point processes, finite-moment Lévy sources, state-dependent parameters | no heavy-tailed (infinite-moment) stable noise; the Stratonovich rule is for Gaussian sources (Marcus covers jumps); two-state (telegraph) noise can be simulated but not expanded |
+| Time structure | rational kernels, hard and distributed delays (exact tree, Padé loops) | time-independent dynamics: no explicit `t` in the equations |
+| Space | stochastic PDEs in `d = 1..3`: two-point functions (`k = 2`) up to two loops, for one or several fields; higher cumulants of single-field models at chosen points (`spatial_points`) | white Gaussian noise in space and time; conserved noise and Model B dynamics are refused; no growing interfaces (KPZ growth statistics); a result whose quadrature accuracy is not certified carries `status = 'approximate'` |
+| Outputs | `C(τ)` on any grid or at any lag, covariance matrices and their parameter derivatives, spectra, kernel integrals, δ components, symbolic rational results | symbolic results for state-space-representable models only (no conductance kernels, size limits) |
 
 ## Requirements
 
@@ -121,7 +247,7 @@ import (with a `DeprecationWarning`) and give the same modules.
 
 ```python
 import daedalus as dd
-model, mod = dd.load_model('kpz_1d')
+model, mod = dd.load_model('allen_cahn_1d_subcritical_infinite')
 res = dd.run(model, dd.Config(k=2, max_ell=1, chi_grid=(-6, 6, 49)), mod)
 ```
 
@@ -136,22 +262,45 @@ coupling coefficient of the noise in the equation of `x` (`dx = ... + c dW`), no
 
 Models can also be declared line by line, without writing the action (`daedalus/api/sde.py`): each line
 contributes its own action term (`.drift` / `.equation`, `.noise`, `.point_process`). A spike-only
-exponential Hawkes network whose rates filter the spike trains themselves:
+exponential Hawkes network whose rates filter the spike trains themselves (one kernel per
+connection, `r[i,j]`), with a simulation of the same model:
 
 ```python
+import numpy as np
 from daedalus.api.sde import SDE
 from daedalus.api.delay import Kernel
 from daedalus.api import compute_cumulants
+from daedalus.api.pp_simulate import cross_covariance
 m = (SDE('Hawkes').population('E', size=2)
      .parameter('a', default=[1.0, 1.0], indexed_by=['E'])
      .parameter('Em', default=[-1.5, -1.5], indexed_by=['E'])
-     .parameter('tau', default=2.0, domain='positive')
+     .parameter('tau', default=[[2.0, 2.0], [2.0, 2.0]], indexed_by=['E', 'E'], domain='positive')
      .parameter('w', default=[[0.4, 0.4], [0.4, 0.4]], indexed_by=['E', 'E'])
-     .define_kernel('r', kernel=Kernel.exponential('tau'))
-     .point_process('n', 'a*exp(Em + sum(w[i,j]*Conv(r, n[j]) for j in E))', population='E'))
-res = compute_cumulants(m.build(), k=2, max_ell=1, external_fields=[('n', 1), ('n', 2)])
-rec = m.simulate(T=500, dt=0.01, n_paths=200, bin=0.25)      # a simulator of the same model
+     .define_kernel('r', kernel=Kernel.exponential('tau[i,j]'), indexed_by=['E', 'E'])
+     .point_process('n', 'a*exp(Em + sum(w[i,j]*Conv(r[i,j], n[j]) for j in E))', population='E'))
+lags = np.array([2, 4, 8])                                     # in bins of 0.25
+res = compute_cumulants(m.build(), k=2, max_ell=1, external_fields=[('n', 1), ('n', 2)],
+                        tau_grid=lags * 0.25, parallel=False, verbose=False)
+C = np.real(res['C_tau_by_ell'][0] + res['C_tau_by_ell'][1])  # tree + one loop
+rec = m.simulate(T=500, dt=0.01, n_paths=200, bin=0.25, seed=1)  # a simulator of the same model
+cov, se = cross_covariance(rec, ('n', 0), ('n', 1), lags)
+print(res['status'], ' tau:', lags * 0.25)
+print('theory    ', np.round(C, 4))
+print('simulation', np.round(cov, 4), '+-', np.round(se, 4))
 ```
+
+prints (about a minute, most of it the simulation)
+
+```
+ok  tau: [0.5 1.  2. ]
+theory     [0.0172 0.0141 0.0095]
+simulation [0.0207 0.0128 0.0089] +- [0.0021 0.0014 0.0018]
+```
+
+Check `res['status']` after a run: `'ok'` is complete; `'incomplete'` means some diagrams could not be
+evaluated and the result is missing those terms; a spatial result whose quadrature accuracy is not
+certified is `'approximate'`; a delayed model whose Padé error estimate misses its tolerance is
+`'target_missed'` (each case also warns).
 
 Equations name their operators (`daedalus/api/operators.py`). The time derivative is `Dt` by default, so the models above
 need no declaration (`∂t` in an equation is the same operator); `.operator('D_t', TimeDerivative())` renames it.
@@ -552,8 +701,10 @@ spatial model) uses the pole engine automatically, and the result records which 
 each part (`result['phase_j_engine']`). To use the pole engine everywhere, set
 `DAEDALUS_PHASE_J_ENGINE=poles` before the run (for example `DAEDALUS_PHASE_J_ENGINE=poles python
 script.py`); this gives the numbers of the release before the change. Phase J refuses to exhaust
-memory: `PHASE_J_MEM_BUDGET_GB` (default 6, or `off`) sets the cap, and a run over it stops with
-`PhaseJResourceError` and the numbers to raise it. See [`ARCHITECTURE.md`](https://github.com/mszuromi/daedalus/blob/main/ARCHITECTURE.md).
+memory: `PHASE_J_MEM_BUDGET_GB` sets the cap in GB (`off` for no limit; zero or a negative value is
+refused). Unset, the cap is 6 GB or a quarter of the machine's memory, whichever is larger, and never more
+than 60 % of the memory minus what the process already holds (with a floor of 0.5 GB or 10 % of the memory).
+A run over it stops with `PhaseJResourceError` and the numbers to raise it. See [`ARCHITECTURE.md`](https://github.com/mszuromi/daedalus/blob/main/ARCHITECTURE.md).
 
 ## Prediagram cache
 
@@ -563,6 +714,14 @@ The package ships the diagram skeletons for 21 `(k, ell)` cells (up to `k = 6, e
 import daedalus as dd
 dd.build_cache([(3, 4), (4, 3)], dry_run=True)   # what would it cost?
 ```
+
+Two large cells, `(4, 3)` (7.3 million classes, 15 MB compressed) and `(6, 2)` (12.5 million classes,
+29 MB), are too big for git and are published as release assets. Nothing is downloaded unless you ask:
+`dd.fetch_cache(cells='all')` (or `cells=[(4, 3)]`, `cells=[(6, 2)]`) downloads the cells into `saved_prediagrams/` and
+checks size, SHA-256, format stamp and class count against
+[`daedalus/engine/enumeration/fetch_manifest.json`](https://github.com/mszuromi/daedalus/blob/main/daedalus/engine/enumeration/fetch_manifest.json) before it accepts a file.
+Using such a cell later needs about 11 kB of memory per class (about 80 GB for `(4, 3)`), so fetching is
+mostly for machines that can hold it.
 
 ## Run the notebooks
 
@@ -576,10 +735,11 @@ Then open one of:
 
 | notebook | purpose |
 |---|---|
-| [`notebooks/model_builder_tutorial.ipynb`](https://github.com/mszuromi/daedalus/blob/main/notebooks/model_builder_tutorial.ipynb) | guided tour — build a temporal model and run it |
+| [`notebooks/tutorials/`](https://github.com/mszuromi/daedalus/tree/main/notebooks/tutorials/) | the tutorial series (start with `00_quick_start.ipynb`) |
 | [`notebooks/model_builder.ipynb`](https://github.com/mszuromi/daedalus/blob/main/notebooks/model_builder.ipynb) | point-and-click model builder (the `ModelUI` form) |
 | [`notebooks/model_runner.ipynb`](https://github.com/mszuromi/daedalus/blob/main/notebooks/model_runner.ipynb) | load and run any saved `daedalus/models/*.model.py` |
 | [`notebooks/examples/`](https://github.com/mszuromi/daedalus/tree/main/notebooks/examples/) | one notebook per capability, each with a simulation overlay |
+| [`notebooks/legacy/`](https://github.com/mszuromi/daedalus/tree/main/notebooks/legacy/) | the earlier guided tour of the hand-written model builder |
 
 If a notebook reports its kernel (`sagemath-10.9`) is missing — e.g. your Sage registered a
 differently-named kernel — just pick your **SageMath** kernel from Jupyter's kernel menu.
@@ -623,4 +783,19 @@ the change.
 
 ## Citing
 
-If you use this software, please cite it — see [`CITATION.cff`](https://github.com/mszuromi/daedalus/blob/main/CITATION.cff).
+If you use Daedalus in your research, please cite the software ([`CITATION.cff`](https://github.com/mszuromi/daedalus/blob/main/CITATION.cff);
+GitHub's "Cite this repository" button gives the same in other formats):
+
+```bibtex
+@software{daedalus,
+  author  = {Szuromi, Matthew and Ocker, Gabriel K.},
+  title   = {Daedalus: automated loop corrections for stochastic dynamics (MSRJD field theory framework)},
+  url     = {https://github.com/mszuromi/daedalus},
+  note    = {version as in CITATION.cff},
+  year    = {2026}
+}
+```
+
+## License
+
+BSD 3-Clause; see [`LICENSE`](https://github.com/mszuromi/daedalus/blob/main/LICENSE).
