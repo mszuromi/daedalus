@@ -27,7 +27,7 @@ from sage.all import SR
 
 import importlib.util
 
-from engine.integration.spatial.diagram_descriptor import diagram_to_cstack
+from daedalus.engine.integration.spatial.diagram_descriptor import diagram_to_cstack
 from tests.oracles.generic_evaluator import (
     loop_self_energy, bubble_delta_C, tadpole_delta_C,
 )
@@ -35,17 +35,17 @@ from tests.oracles.temporal_integrate import (
     sigma_parametric, bubble_edges,
 )
 from tests.oracles import loop_dyson
-from engine.integration.spatial.pipeline_bridge import (
+from daedalus.engine.integration.spatial.pipeline_bridge import (
     build_pipeline_records, _legs_to_phys_idx,
 )
-from engine.diagrams.type_assignment import build_field_index_map
+from daedalus.engine.diagrams.type_assignment import build_field_index_map
 
 
 @pytest.fixture(scope='module')
 def rd_ell1():
-    from api.model import ModelBuilder
-    from api._propagator import build_propagator
-    from api.compute import FieldTheory
+    from daedalus.api.model import ModelBuilder
+    from daedalus.api._propagator import build_propagator
+    from daedalus.api.compute import FieldTheory
 
     model = (ModelBuilder('rd1', n_populations=0)
              .physical_field('phi', spatial_dim=1)
@@ -53,7 +53,7 @@ def rd_ell1():
              .parameter('D', default=1.0, domain='positive')
              .parameter('g', default=0.3, domain='real')
              .parameter('T', default=1.0, domain='positive')
-             .equation(lhs='(Dt + mu - D*Laplacian)*phi', rhs='-g*phi^2')
+             .mf_residual(lhs='(Dt + mu - D*Laplacian)*phi', rhs='-g*phi^2')
              .set_action_text('phit*((Dt + mu - D*Laplacian)*phi + g*phi^2) - T*phit^2')
              .boundary('infinite').initial('stationary').build())
     ft = FieldTheory(model, taylor_order=4)
@@ -127,11 +127,11 @@ def test_generic_bubble_dC_matches_loop_dyson(rd_ell1):
 @pytest.fixture(scope='module')
 def allencahn_ell1():
     """Allen-Cahn (φ̃φ³) d=1, λ=0.1: ell=1 (descriptor, 𝒮(Γ)·prefactor) pairs."""
-    from api._propagator import build_propagator
-    from api.compute import FieldTheory
+    from daedalus.api._propagator import build_propagator
+    from daedalus.api.compute import FieldTheory
     repo = os.path.join(os.path.dirname(__file__), '..')
     spec = importlib.util.spec_from_file_location(
-        'ac', os.path.join(repo, 'models',
+        'ac', os.path.join(repo, 'daedalus', 'models',
                            'allen_cahn_1d_subcritical_infinite.model.py'))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -179,5 +179,5 @@ def test_tadpole_matches_allen_cahn_oracle(allencahn_ell1):
     qg = np.linspace(0.0, 60.0, 6000)
     dC0 = np.array([tadpole_delta_C(tad, pre, float(q), np.array([0.0]),
                                     A, B, mu, D)[0] for q in qg])
-    dvar = 2.0 * np.trapz(dC0, qg) / (2.0 * np.pi)     # even in q → 2∫₀
+    dvar = 2.0 * np.trapezoid(dC0, qg) / (2.0 * np.pi)     # even in q → 2∫₀
     assert abs(dvar - (-0.0375)) <= 5e-4, f"δ⟨φ²⟩={dvar:.6f}, expected −0.0375"

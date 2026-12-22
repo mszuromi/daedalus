@@ -23,7 +23,7 @@ S_(1,2) ∋  κ · g · vt · v' · n'
 
 The kernel SR symbol `g` ends up in the **vertex coefficient**, not just
 the (1,1) bilinear. The existing pipeline substitutes `g → ĝ(ω)` only in
-the (1,1) matrix `K_ft` ([api/_propagator.py:563-566](../pipeline/_propagator.py)) —
+the (1,1) matrix `K_ft` ([daedalus/api/_propagator.py:563-566](../pipeline/_propagator.py)) —
 interaction-vertex kernel factors are left as raw SR symbols and would
 either:
 
@@ -32,7 +32,7 @@ either:
 - silently get treated as a free parameter and produce wrong numbers.
 
 The existing infrastructure for non-local **source** vertices
-(`NoiseSourceType` at [engine/core/vertices.py:110](../msrjd/core/vertices.py)) is the right shape but
+(`NoiseSourceType` at [daedalus/engine/core/vertices.py:110](../msrjd/core/vertices.py)) is the right shape but
 covers only auto-cumulant noise sources (`correlated_noises` block), not
 interaction vertices with conductance-multiplicative synapses.
 
@@ -120,7 +120,7 @@ Tests:
 
 ### Phase 2 — propagate to vertex extraction (next session)
 
-Modify `extract_vertex_types` ([engine/core/vertices.py:252](../msrjd/core/vertices.py)) to:
+Modify `extract_vertex_types` ([daedalus/engine/core/vertices.py:252](../msrjd/core/vertices.py)) to:
 
 1. After decomposing a sector into monomials, for each monomial scan
    its coefficient for kernel symbols listed in
@@ -164,6 +164,19 @@ For the equivalent frequency-domain integrator
 (`tests/oracles/symbolic.py`), the modification is direct: insert
 the `ĝ(ω_leg)` factor at the vertex like the existing
 `NoiseSourceType` path does at lines 364-366.
+
+## Nonlinear arguments: Markov embedding
+
+A kernel of a product of fluctuation legs, ``Conv(g, dv^2)`` (from
+``Conv(g, v^2)`` or ``Conv(g, phi(v))`` expanded at the saddle), is NOT a
+conductance vertex: every leg of the product sits at the same earlier time
+``s``, bridged to ``t`` by ``g(t - s)`` once.  The slot machinery above puts the
+kernel on ONE copy of the leg (``x (g * x)``), which gave one-loop terms 10-25 %
+off with status 'ok'.  ``reduce_conv_in_action`` therefore refuses such a term
+for a kernel with memory (``NonlinearConvError``; a ``c delta`` kernel is a
+weight and stays), and the SDE front end embeds it: the kernel's rational image
+becomes a chain of linear auxiliary fields fed by the nonlinear argument
+(``SDE._embed_nonlinear_convs``), exactly the hand-written Markov embedding.
 
 ## Compatibility
 

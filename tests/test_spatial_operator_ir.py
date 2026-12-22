@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from sage.all import SR, I, var, function
 
-from api.spatial_operator_ir import (
+from daedalus.api.spatial_operator_ir import (
     Lap, Dt, Dx, apply_linearity, expand_about_saddle, kill_means,
     to_derived_generators, form_factor, prepare_action, fourier_lower,
     classify_generators,
@@ -171,8 +171,8 @@ def test_operator_ir_derivative_vertex_raises_clean_phase4_error():
     the ∇²(δφ²)/∇²(δφ³) vertices are correctly flagged as needing the
     momentum-first form-factor integrator."""
     import pytest
-    from api.model import ModelBuilder
-    from engine.core.field_theory import FieldTheory
+    from daedalus.api.model import ModelBuilder
+    from daedalus.engine.core.field_theory import FieldTheory
 
     m = (ModelBuilder('ch_v2', n_populations=0)
          .physical_field('phi', spatial_dim=1)
@@ -198,8 +198,8 @@ def test_temporal_model_untouched_by_spatial_v2():
     and the operator-IR overrides on ``ns._operator_ir`` (model_compiler), so
     asserting those are absent/off PROVES neither path can fire — ``Dt`` stays
     the bare v1 multiplicative symbol and the action expands exactly as before."""
-    from api.model import ModelBuilder
-    from engine.core.field_theory import FieldTheory
+    from daedalus.api.model import ModelBuilder
+    from daedalus.engine.core.field_theory import FieldTheory
 
     m = (ModelBuilder('ou_temporal', n_populations=0)
          .physical_field('phi')                       # NO spatial_dim → temporal
@@ -258,8 +258,8 @@ def test_operator_ir_authoring_through_modelbuilder():
     field_theory namespace → model_compiler action lambda — with the IR ops
     overriding the bare symbols ONLY in this opted-in model's action namespace.
     """
-    from api.model import ModelBuilder
-    from engine.core.field_theory import FieldTheory
+    from daedalus.api.model import ModelBuilder
+    from daedalus.engine.core.field_theory import FieldTheory
 
     m = (ModelBuilder('rd_v2_operator_ir', n_populations=0)
          .physical_field('phi', spatial_dim=1)
@@ -302,8 +302,8 @@ def test_operator_ir_reduces_to_v1_action_for_reaction_diffusion():
     ``.operator_ir()`` reaction-diffusion model flows through the entire
     validated v1 pipeline unchanged.  Compares the evaluated/processed action
     SR expression of the two authorings term-for-term."""
-    from api.model import ModelBuilder
-    from engine.core.field_theory import FieldTheory
+    from daedalus.api.model import ModelBuilder
+    from daedalus.engine.core.field_theory import FieldTheory
 
     def _build(use_ir):
         tb = (ModelBuilder('rd_cmp', n_populations=0)
@@ -335,8 +335,8 @@ def test_operator_ir_end_to_end_matches_v1_through_compute_cumulants():
     confirming the v2 authoring flows through the whole pipeline (MF solve,
     propagator, spatial bridge) unchanged."""
     import numpy as np
-    from api.compute import compute_cumulants
-    from api.model import ModelBuilder
+    from daedalus.api.compute import compute_cumulants
+    from daedalus.api.model import ModelBuilder
 
     def _build(use_ir):
         tb = (ModelBuilder('rd_e2e', n_populations=0)
@@ -345,7 +345,7 @@ def test_operator_ir_end_to_end_matches_v1_through_compute_cumulants():
               .parameter('D', default=1.0, domain='positive')
               .parameter('g', default=0.35, domain='real')
               .parameter('T', default=1.0, domain='positive')
-              .equation(lhs='(Dt + mu - D*Laplacian)*phi', rhs='-g*phi^2'))
+              .mf_residual(lhs='(Dt + mu - D*Laplacian)*phi', rhs='-g*phi^2'))
         if use_ir:
             tb = tb.set_action_text(
                 'phit*(Dt(phi) + mu*phi - D*Lap(phi) + g*phi^2) - T*phit^2'
@@ -379,8 +379,8 @@ def test_operator_ir_derivative_vertex_one_loop():
     it is correct but expensive end-to-end, so it is not exercised here."""
     import numpy as np
     import pytest
-    from api.compute import compute_cumulants
-    from api.model import ModelBuilder
+    from daedalus.api.compute import compute_cumulants
+    from daedalus.api.model import ModelBuilder
 
     m = (ModelBuilder('rd_deriv_e2e', n_populations=0)
          .physical_field('phi', spatial_dim=1)
@@ -388,7 +388,7 @@ def test_operator_ir_derivative_vertex_one_loop():
          .parameter('D', default=2.0, domain='positive')
          .parameter('g', default=0.3, domain='real')
          .parameter('T', default=1.0, domain='positive')
-         .equation(lhs='(Dt + mu - D*Laplacian)*phi', rhs='g*Laplacian*phi^2')
+         .mf_residual(lhs='(Dt + mu - D*Laplacian)*phi', rhs='g*Laplacian*phi^2')
          .set_action_text(
              'phit*(Dt(phi) + mu*phi - D*Lap(phi) - g*Lap(phi^2)) - T*phit^2')
          .operator_ir().boundary('infinite').initial('stationary').build())
@@ -420,12 +420,12 @@ def test_operator_ir_multivertex_table_and_formfactor():
     types PER NODE, reducing to the single-mode form factor when one weight→0."""
     import sympy as _sp
     from sage.all import SR
-    from api.model import ModelBuilder
-    from engine.core.field_theory import FieldTheory
-    from api._propagator import build_propagator
-    from engine.integration.spatial.pipeline_bridge import (
+    from daedalus.api.model import ModelBuilder
+    from daedalus.engine.core.field_theory import FieldTheory
+    from daedalus.api._propagator import build_propagator
+    from daedalus.engine.integration.spatial.pipeline_bridge import (
         build_pipeline_records, diagram_form_factor, _legs_to_phys_idx)
-    from engine.diagrams.type_assignment import build_field_index_map
+    from daedalus.engine.diagrams.type_assignment import build_field_index_map
 
     m = (ModelBuilder('mb+kpz', n_populations=0)
          .physical_field('phi', spatial_dim=1)
@@ -434,19 +434,20 @@ def test_operator_ir_multivertex_table_and_formfactor():
          .parameter('g', default=0.15, domain='real')
          .parameter('kpz', default=0.3, domain='real')
          .parameter('T', default=1.0, domain='positive')
-         .equation(lhs='(Dt + mu - D*Laplacian)*phi', rhs='0')
+         .mf_residual(lhs='(Dt + mu - D*Laplacian)*phi', rhs='0')
          .set_action_text('phit*(Dt(phi) + mu*phi - D*Lap(phi) - g*Lap(phi^2) '
                           '- (kpz/2)*Dx(phi,0)^2) - T*phit^2')
          .operator_ir().boundary('infinite').initial('stationary').build())
     ft = FieldTheory(m, taylor_order=4)
     ft.expand()                                  # used to raise the single-mode gate
 
-    # (a) two distinct vertex types, both φ̃φ², weights c_t/Σc summing to 1
+    # (a) two distinct vertex types, both φ̃φ², weights c_t/c_group with
+    # c_group the norm of the couplings (so Σ w_t² = 1, never a 0/0)
     tbl = ft._ns._operator_ir_vertex_terms
     assert len(tbl) == 2
     assert {t['mode'] for t in tbl} == {'composite', 'perleg'}
     assert all(t['n_phys'] == 2 for t in tbl)
-    assert (SR(sum(SR(t['weight']) for t in tbl)) - 1).simplify_full().is_zero()
+    assert (SR(sum(SR(t['weight']) ** 2 for t in tbl)) - 1).simplify_full().is_zero()
 
     # (b) per-node form factor reduces to single-mode when the other weight is 0
     prop = build_propagator(ft, m, use_cache=False, verbose=False)

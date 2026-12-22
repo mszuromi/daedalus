@@ -63,7 +63,7 @@ there is no place left to silently drop one.
 ## Data flow
 
 ```
-compute_cumulants(model, k=2, max_ell=ℓ, spatial_grid=xs, …)        [api/compute.py]
+compute_cumulants(model, k=2, max_ell=ℓ, spatial_grid=xs, …)        [daedalus/api/compute.py]
   │  [1/7] expand action → vertices/sources     [2/7] propagator     [3/7] mean field
   │       (shared with the temporal path — same code)
   ▼  [4/7] momentum stays symbolic (Laplacian) → skip ω pole-finder + Phase J
@@ -85,11 +85,11 @@ and the back half diverges into the integrator instead of the ω-domain Phase J.
 
 | File | Role |
 |---|---|
-| `engine/integration/spatial/full_integrator.py` | THE integrator: `diagram_correlator`/`_value`/`_kinematic` (momentum-space, ret+adv, Symanzik chamber quadrature); the analytic-IFT analogues `diagram_correlator_x`/`_value_x` + `_symanzik_kernel_batch` (per-sample heat-kernel) + `_formfactor_average_x` (derivative-vertex moment); `diagram_kinematic(method='grid'|'mc', mc_n, mc_seed)` (switchable backend); `_momentum_factor_batch` (Symanzik, vectorized). |
-| `engine/integration/spatial/causal_chambers.py` | enumerate the retarded-poset chambers; the smooth nested-time quadrature primitive. |
-| `engine/integration/spatial/diagram_descriptor.py` | `diagram_to_cstack(td)` — typed diagram → C-stack (contract noise sources, classify edges). |
-| `engine/integration/spatial/pipeline_bridge.py` | `compute_spatial_correlator_generic` (the loop orchestrator: analytic-IFT vs numerical-FT gate, the memory guard, the `SPATIAL_INTEGRATOR` backend switch), `_formfactor_callable` + `_build_wick_moment` (the joint-`(ℓ,q)` Wick form-factor moment → `ff.moment_x`), `_via_pipeline` (tree + (A,B,N) certification), `build_pipeline_records` (same `enumerate_unique_diagrams` as temporal). |
-| `api/compute.py` | `compute_cumulants` spatial branch + the `q→x` transforms. |
+| `daedalus/engine/integration/spatial/full_integrator.py` | THE integrator: `diagram_correlator`/`_value`/`_kinematic` (momentum-space, ret+adv, Symanzik chamber quadrature); the analytic-IFT analogues `diagram_correlator_x`/`_value_x` + `_symanzik_kernel_batch` (per-sample heat-kernel) + `_formfactor_average_x` (derivative-vertex moment); `diagram_kinematic(method='grid'|'mc', mc_n, mc_seed)` (switchable backend); `_momentum_factor_batch` (Symanzik, vectorized). |
+| `daedalus/engine/integration/spatial/causal_chambers.py` | enumerate the retarded-poset chambers; the smooth nested-time quadrature primitive. |
+| `daedalus/engine/integration/spatial/diagram_descriptor.py` | `diagram_to_cstack(td)` — typed diagram → C-stack (contract noise sources, classify edges). |
+| `daedalus/engine/integration/spatial/pipeline_bridge.py` | `compute_spatial_correlator_generic` (the loop orchestrator: analytic-IFT vs numerical-FT gate, the memory guard, the `SPATIAL_INTEGRATOR` backend switch), `_formfactor_callable` + `_build_wick_moment` (the joint-`(ℓ,q)` Wick form-factor moment → `ff.moment_x`), `_via_pipeline` (tree + (A,B,N) certification), `build_pipeline_records` (same `enumerate_unique_diagrams` as temporal). |
+| `daedalus/api/compute.py` | `compute_cumulants` spatial branch + the `q→x` transforms. |
 
 **Oracle-only (NOT on the production path)**, kept as independent cross-checks in
 `tests/oracles/` (moved out of the library in audit W7): `loop_dyson.py`,
@@ -101,11 +101,11 @@ tests — see their module headers.
 
 | Axis | Supported | Deferred |
 |---|---|---|
-| correlator order `k` | `k = 2` (two-point) through `compute_cumulants`; **any `k` at the integrator/bridge level** (June 2026): matrix-`𝓑` Symanzik + multivariate heat-kernel IFT (`_heat_kernel_x_general`) + the orbit–stabilizer external-Wick mapping sum (`diagram_correlator_pts` ÷ `external_wick_compensation`) — plain vertices, any `d`; trust battery in `tests/test_spatial_general_k.py` (k=2 bit-reduction, per-sample `momfac = pref·e^{−q⃗ᵀ𝓑q⃗}` identity vs the independent q-path, analytic IFT vs 2-d quadrature, k=3 route equivalence q-path↔x-path tree+1-loop, permutation invariance, k=3 third-cumulant vs lattice sim) | `method='bessel'` at k≥3; coupled k≥3 through `compute_cumulants` (bridge driver `compute_coupled_kpoint` works — scalar-D, plain vertices; decoupled-limit anchor 4e-5, cross-coupled complex-mode reality 5e-18 at tree+1-loop); coupled unequal-D loop dressing at k≥3 (at k=2 the insertion machinery supports **any Dyson order** — Bell/partition expansion of (1/Dⁿ)∂ⁿV/V + generalized-partial-fraction 𝓗_n labels, symbolic-exact to 2e-14 at n≤4, ladder-validated O(ρ)→O(ρ²)→O(ρ³); cost grows combinatorially with order). NOTE k≥3 public API: `compute_cumulants(k>=3, spatial_points=(n_pts,k-1,2))` → `C_kpoint`; k≥3 derivative-vertex analytic IFT via the multivariate Wick moment (`_build_wick_moment_multi`, KPZ route equivalence tree 7e-13 / 1-loop 6e-9); cross-coupled 1-loop needs the memory-safe grid (the (grid×assignments) amp array is the cost driver). |
+| cumulant order `k` | `k = 2` (two-point) through `compute_cumulants`; **any `k` at the integrator/bridge level** (June 2026): matrix-`𝓑` Symanzik + multivariate heat-kernel IFT (`_heat_kernel_x_general`) + the orbit–stabilizer external-Wick mapping sum (`diagram_correlator_pts` ÷ `external_wick_compensation`) — plain vertices, any `d`; trust battery in `tests/test_spatial_general_k.py` (k=2 bit-reduction, per-sample `momfac = pref·e^{−q⃗ᵀ𝓑q⃗}` identity vs the independent q-path, analytic IFT vs 2-d quadrature, k=3 route equivalence q-path↔x-path tree+1-loop, permutation invariance, k=3 third-cumulant vs lattice sim) | `method='bessel'` at k≥3; coupled k≥3 through `compute_cumulants` (bridge driver `compute_coupled_kpoint` works — scalar-D, plain vertices; decoupled-limit anchor 4e-5, cross-coupled complex-mode reality 5e-18 at tree+1-loop); coupled unequal-D loop dressing at k≥3 (at k=2 the insertion machinery supports **any Dyson order** — Bell/partition expansion of (1/Dⁿ)∂ⁿV/V + generalized-partial-fraction 𝓗_n labels, symbolic-exact to 2e-14 at n≤4, ladder-validated O(ρ)→O(ρ²)→O(ρ³); cost grows combinatorially with order). NOTE k≥3 public API: `compute_cumulants(k>=3, spatial_points=(n_pts,k-1,2))` → `C_kpoint`; k≥3 derivative-vertex analytic IFT via the multivariate Wick moment (`_build_wick_moment_multi`, KPZ route equivalence tree 7e-13 / 1-loop 6e-9); cross-coupled 1-loop needs the memory-safe grid (the (grid×assignments) amp array is the cost driver). |
 | loop order `ℓ` | `0, 1, 2` (gated and validated) | `ℓ ≥ 3`: unvalidated and costly; the k=2 mirror completion is now index-based (`_needs_mirror`, paper Prop. `prop_ext_compensation`) so ℓ=3 is at least *correct* in principle (`tests/test_spatial_external_index.py`, slow test), but nothing above ℓ=2 has been checked against a simulation |
 | dimension `d` | `d ∈ {1,2,3}` for **all** vertex types — polynomial AND derivative/form-factor (the `d≥2` transverse-momentum average is the `L·d`-dim GH, validated vs brute `∫dᵈℓ` to 1e-14 at d=2) | `d ≥ 2` loops are more UV-divergent (the bare value is cutoff-sensitive — needs renormalisation, like the `d≥2` tadpole) |
 | vertices | simple polynomial `φⁿ` (any degree); **composite-derivative ∇/∂ vertices** `∇²(φⁿ)`/`∂ₓ(φ²)` (Model B, Burgers), **per-leg-derivative** `(∂ₓφ)²` (KPZ), AND **any MIX of them** in one theory (per-node coupling-weighted form-factor table — Allen-Cahn⊕Model B⊕KPZ computes), generic in `ℓ` and `k` | field-degree≥3 composite (`∇²φ³`), a drift that differs between fields or is off-diagonal (no Galilean frame; refused), a drift at `d≥2`, convolution/non-local vertices. NB a *same-signature* cross of two derivative vertices (e.g. Model B `∇²(φ²)` × KPZ `(∂φ)²`) gives a higher-degree loop form factor that can be **UV-divergent** — computed honestly, but the bare value is cutoff-dependent (needs renormalisation). |
-| noise | white Gaussian (2-point φ̃² → C lines); **non-Gaussian white-in-time κ⁽ⁿ⁾ point sources** (φ̃ⁿ, n≥3 → an internal vertex with n retarded edges through the same chamber integrator; tree validated vs a semi-analytic oracle to 2e-10 at converged n_t — `test_k3_nongaussian_noise_source_tree`; equal-point κ₃(0,0) is UV log-divergent in d=1, computed honestly/cutoff-sensitive) | spatially-colored or temporally-colored spatial noise (temporal pipeline supports colored kernels; spatial port open) |
+| noise | white Gaussian (2-point φ̃² → C lines); **non-Gaussian white-in-time κ⁽ⁿ⁾ point sources** (φ̃ⁿ, n≥3 → an internal vertex with n retarded edges through the same chamber integrator; tree validated vs a semi-analytic oracle to 2e-10 at converged n_t — `test_k3_nongaussian_noise_source_tree`; equal-point κ₃(0,0) is UV log-divergent in d=1, computed honestly/cutoff-sensitive) | spatially-colored or temporally-colored spatial noise (temporal pipeline supports colored kernels; spatial port open); **conserved noise** `∇·η` (spectrum `T\|q\|²`) is refused by name at the noise extractor (`spatial_correlator._noise_value`) and in the SDE front end: every C line would need a `\|k_e\|²` factor (a form factor on the noise vertices — the tree heat kernels, the analytic IFT and the prefactors all assume a constant noise vertex), and the Model B dynamics it belongs to also need the `k⁴` propagator and the `∇²φ³` vertex, both refused |
 | initial condition | stationary | transient ICs |
 
 ### Constant drift — the Galilean boost
@@ -237,11 +237,14 @@ saddle `φ*=0` (KPZ/Burgers) `V→0` and the propagator is the pure heat kernel.
 `ℓ=1` runs fast end-to-end; `ℓ≥2` is *correct but expensive* (a runtime warning,
 not a hard gate).  **MULTIPLE distinct derivative vertices in one theory** are
 supported: the operator-IR lowering stashes a per-vertex-type TABLE
-(`ns._operator_ir_vertex_terms` = each type's coupling weight `c_t/Σc`, leg
+(`ns._operator_ir_vertex_terms` = each type's coupling weight `c_t/c_group`, leg
 count, chain, mode), and `diagram_form_factor` sums the matching types PER NODE
 (`𝔉(v)=Σ_t w_t 𝔣_t`), so a mixed diagram reconstructs every cross term while the
-prefactor's merged coupling cancels the weight normalisation — exactly the
-single-type behaviour when one vertex.  **Remaining (genuine, non-bespoke)
+prefactor's group coupling `c_group` cancels the weight normalisation — exactly
+the single-type behaviour when one vertex.  A plain local vertex with the same
+fields as a derivative one (`g∇²(φ²)` and `cφ²`, both `φ̃φ²`) is a type of its
+own (empty chain, `𝔣=1`), and `c_group = sqrt(Σ_t c_t²)` (not `Σ_t c_t`), so
+couplings that sum to zero do not cancel the vertex.  **Remaining (genuine, non-bespoke)
 limits:** field-degree≥3 composite vertices (`∇²φ³` — a ≥3-leg/sunset topology,
 gated in `theory_compiler`); a drift `V` that is not one common `v·∂ₓφ` for
 every field (see *Constant drift* below).
@@ -284,10 +287,19 @@ tens of GB → OOM. Controls (all in `compute_cumulants`/the bridge via env or `
 
 | Backend / knob | Effect |
 |---|---|
-| **memory guard** (always on) | estimates the worst chamber's `(P, n_x)` allocation up front; raises `SpatialPropagatorError` with the `n_V/n_C/P` numbers if it exceeds `SPATIAL_MEM_BUDGET_GB` (a positive number of GB, or `off` for no limit; `0` / negative values are refused; unset: the RAM-aware default of at most 6 GB) — ℓ≥2 can **never silently OOM-crash**. |
+| **memory guard** (always on) | estimates the worst chamber's `(P, n_x)` allocation up front; raises `SpatialPropagatorError` with the `n_V/n_C/P` numbers if it exceeds `SPATIAL_MEM_BUDGET_GB` (a positive number of GB, or `off` for no limit; `0` / negative values are refused; unset: the RAM-aware default of at most the larger of 6 GB and a quarter of RAM) — ℓ≥2 can **never silently OOM-crash**. |
 | `SPATIAL_INTEGRATOR=grid` (default) | deterministic causal-chamber product quadrature — the validated path; **bit-identical** regardless of the other knobs. |
 | `SPATIAL_INTEGRATOR=mc` (+ `SPATIAL_MC_N`, default 1e6) | importance-sampled Monte-Carlo (`diagram_kinematic(method='mc')`): nested `Exp(μ)` time-gaps + `Exp(μ)` σ's; bounded memory, `O(1/√N)`. **Validated <0.1% for PLAIN φⁿ vertices** (the feasible ℓ=2 path for Allen-Cahn/RD where the grid OOMs); **BIASED for derivative vertices** (the `det M→0` loop-degeneracy singularity → infinite variance). |
 | `SPATIAL_GRID_NT` / `SPATIAL_GRID_NS` | coarsen the loop grid (accuracy tradeoff — validate vs the simulator). |
+
+`mc` and `bessel` exist only on the single-field k=2 analytic-IFT path. The coupled
+multi-field route (spectral assignments, k=2 and k-point), the single-field k-point route
+and the numerical-FT route (derivative vertices at d≥2) have only the product grid: there
+`SPATIAL_INTEGRATOR=mc`/`bessel` (and `SPATIAL_MC_N`) is not applied, a
+`SpatialIntegratorWarning` says so, and the result's info records `integrator='grid'` with
+`integrator_requested`. The coupled route checks every chamber of every loop diagram against
+the budget before it evaluates any; its refusal names the finest common
+`SPATIAL_GRID_NT = SPATIAL_GRID_NS` that fits (down to 8).
 
 **Practical guidance:** ℓ=1 is fast + exact for every theory; for ℓ=2, plain theories use
 `SPATIAL_INTEGRATOR=mc`, derivative theories use `SPATIAL_INTEGRATOR=bessel` at d=1.
@@ -331,6 +343,6 @@ Foundational check (local prototype script): plain integrand = a single Bessel-K
   `pipeline_linear_field_2d_sim_compare.ipynb`,
   `pipeline_reaction_diffusion_2d_loop_sim_compare.ipynb` — earlier spatial validations.
 
-Model files: `models/allen_cahn_1d_subcritical_infinite.model.py` (and a local quintic
-variant of it). Simulators: `simulations/spatial_field_1d_sim.py`,
-`simulations/spatial_field_2d_sim.py` (and a local φ⁶ variant of the 1-D one).
+Model files: `daedalus/models/allen_cahn_1d_subcritical_infinite.model.py` (and a local quintic
+variant of it). Simulators: `daedalus/simulations/spatial_field_1d_sim.py`,
+`daedalus/simulations/spatial_field_2d_sim.py` (and a local φ⁶ variant of the 1-D one).

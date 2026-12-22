@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -24,10 +25,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from sage.all import SR                                             # noqa: E402
 
-from api import compute_cumulants                                   # noqa: E402
-from api.delay import Kernel                                        # noqa: E402
-from api.sde import SDE, SDEError                                   # noqa: E402
-from api.noise import Gaussian                                      # noqa: E402
+from daedalus.api import compute_cumulants                                   # noqa: E402
+from daedalus.api.delay import Kernel                                        # noqa: E402
+from daedalus.api.sde import SDE, SDEError                                   # noqa: E402
+from daedalus.api.noise import Gaussian                                      # noqa: E402
 from test_conv_leg_operator_hawkes import (ASYM, SYM, TAU,          # noqa: E402
                                            spike_only_form, voltage_form)
 
@@ -63,9 +64,9 @@ def pp_composed(n_pop, p=ASYM):
                            population='E'))
 
 
-def _run(m, k, max_ell, ext, tau):
+def _run(m, k, max_ell, ext, tau, **kw):
     return compute_cumulants(m, k=k, max_ell=max_ell, external_fields=ext, tau_grid=tau,
-                             parallel=False, verbose=False, use_cache=False)
+                             parallel=False, verbose=False, use_cache=False, **kw)
 
 
 def _identical(r1, r2, max_ell, status='ok'):
@@ -175,7 +176,7 @@ def test_errors_are_named():
 
 def test_marked_size():
     s = SDE('pp marks').parameter('a', default=0.5).parameter('c', default=2.0) \
-        .point_process('n', 'a', size='c')
+        .point_process('n', 'a', jump_size='c')
     assert '(exp(c*nt[i]) - 1)*a' in s.action_text()
     assert s.equations()[0]['rhs'].replace(' ', '') in ('c*a', 'a*c')
 
@@ -183,7 +184,7 @@ def test_marked_size():
 # ── simulator ─────────────────────────────────────────────────────────
 
 def test_simulator_poisson_rate_and_bias_free_constant_rate():
-    from api.pp_simulate import mean_rate, cross_covariance
+    from daedalus.api.pp_simulate import mean_rate, cross_covariance
     s = SDE('pp const').parameter('a', default=2.0).point_process('n', 'a')
     rec = s.simulate(T=200, dt=0.01, n_paths=200, burn_in=1.0, bin=0.1, seed=3)
     m, se = mean_rate(rec, 'n', 0)
@@ -204,7 +205,7 @@ def _theory_1n(tau):
 def test_simulator_one_neuron_hawkes_vs_theory_fast():
     """CI-fast: rate and autocovariance of the 1-neuron spike-only Hawkes vs
     tree + one loop, within 4 standard errors (+ the O(dt) bias budget)."""
-    from api.pp_simulate import mean_rate, cross_covariance
+    from daedalus.api.pp_simulate import mean_rate, cross_covariance
     lags = np.array([4, 8, 16])
     rate, C = _theory_1n(lags * 0.25)
     rec = pp_spike_only(1).simulate(T=400, dt=0.01, n_paths=400, burn_in=40, bin=0.25, seed=11)
@@ -216,7 +217,7 @@ def test_simulator_one_neuron_hawkes_vs_theory_fast():
 
 @pytest.mark.slow
 def test_simulator_two_neuron_hawkes_cross_covariance_vs_theory():
-    from api.pp_simulate import mean_rate, cross_covariance
+    from daedalus.api.pp_simulate import mean_rate, cross_covariance
     lags = np.array([-8, -2, 2, 8])
     s = pp_spike_only(2, p=SYM, name='Exp Hawkes spike-only sym 2')
     r = _run(s.build(), 2, 1, [('n', 1), ('n', 2)], lags * 0.25)
@@ -242,7 +243,7 @@ def test_spike_only_two_neuron_bit_identical_to_builder():
 def _delay_builder():
     """Hand-written voltage form: n_i ~ PP(a exp(v_i)), tau v_i' = -(v_i - Em)
     + sum_j w_ij (g * n_j), g the alpha function delayed by d."""
-    from api.model import TemporalModelBuilder
+    from daedalus.api.model import TemporalModelBuilder
     b = (TemporalModelBuilder('Hawkes delayed alpha')
          .population('E', size=2).physical_field('n', population='E')
          .physical_field('v', population='E')
@@ -290,8 +291,12 @@ def test_delayed_alpha_network_voltage_form_bit_identical_to_builder():
     ext, tau = [('n', 1), ('n', 2)], np.array([-3.0, 0.5, 3.0])
     _run(_delay_builder(), 2, 0, ext, tau)                      # warm-up
     # the automatic Pade order stops at n_max = 16 with an estimated 1.4e-5 against the 1e-8 target, which
-    # #50 marks status 'target_missed' (was 'ok'); both forms must agree on that too
-    r1, r2 = _run(_delay_pp('voltage').build(), 2, 1, ext, tau), _run(_delay_builder(), 2, 1, ext, tau)
+    # #50 marks status 'target_missed' (was 'ok'); both forms must agree on that too.  No wall-time cap: the
+    # order-16 step is predicted near the default 900 s, so on a slow runner one form stopped at n = 8
+    # and the other went on to 16 (different orders, not different arithmetic)
+    nocap = dict(delay={'wall_max': float('inf')})
+    r1 = _run(_delay_pp('voltage').build(), 2, 1, ext, tau, **nocap)
+    r2 = _run(_delay_builder(), 2, 1, ext, tau, **nocap)
     _identical(r1, r2, 1, status='target_missed')
     assert r1['delay']['n'] == r2['delay']['n'] == 16
     assert r1['delay']['est_rel_error'] == r2['delay']['est_rel_error'] < 1e-4
@@ -305,11 +310,23 @@ def test_delayed_spike_only_equals_voltage_form():
     ext, tau = [('n', 1), ('n', 1)], np.array([-3.0, 0.5, 3.0])
     out = []
     for form in ('voltage', 'spike'):
-        r = compute_cumulants(_delay_pp(form, n_pop=1, w=((0.5,),)).build(), k=2, max_ell=1,
-                              external_fields=ext, tau_grid=tau, parallel=False, verbose=False,
-                              use_cache=False, delay={'order': 8})
-        assert r['status'] == 'ok'
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')     # the order-8 estimate misses the default target
+            r = compute_cumulants(_delay_pp(form, n_pop=1, w=((0.5,),)).build(), k=2, max_ell=1,
+                                  external_fields=ext, tau_grid=tau, parallel=False, verbose=False,
+                                  use_cache=False, delay={'order': 8})
+        # a pinned order is estimated against the order below it, and reports
+        # 'target_missed' when that estimate is above the default tol; the
+        # test is about the equality of the two forms, not about the target
+        assert r['status'] in ('ok', 'target_missed')
+        info = r['delay']
+        assert info['n'] == 8 and info['tree'] == 'exact'
+        assert np.isfinite(info['est_rel_error'])
+        assert (r['status'] == 'ok') == bool(info['target_met'])
         out.append(r)
+    assert out[0]['status'] == out[1]['status']
+    np.testing.assert_allclose(out[1]['delay']['est_rel_error'], out[0]['delay']['est_rel_error'],
+                               rtol=1e-6)
     for ell in (0, 1):
         a = np.asarray(out[0]['C_tau_by_ell'][ell])
         b = np.asarray(out[1]['C_tau_by_ell'][ell])
@@ -336,7 +353,7 @@ def test_kernel_product_with_swapped_indices():
 
 
 def test_simulator_shared_gaussian_noise_and_refusals():
-    from api.pp_simulate import PPSimulationError
+    from daedalus.api.pp_simulate import PPSimulationError
     s = (SDE('pp corr').parameter('D', default=0.5).field('x').field('y')
          .equation('x', lhs='Dt*x + x', rhs='0').equation('y', lhs='(2*Dt + 1)*y', rhs='0')
          .noise('xi', Gaussian(var='2*D'), couples={'x': 1, 'y': 1}))
@@ -349,6 +366,6 @@ def test_simulator_shared_gaussian_noise_and_refusals():
            .point_process('n', 'exp(-1 + Conv(K, 2*v))'))
     with pytest.raises(PPSimulationError, match='field element'):
         bad.simulate(T=1, dt=0.01, n_paths=2)
-    marks = SDE('pp marks sim').parameter('a', default=2.0).point_process('n', 'a', size='0.5')
+    marks = SDE('pp marks sim').parameter('a', default=2.0).point_process('n', 'a', jump_size='0.5')
     rec = marks.simulate(T=50, dt=0.01, n_paths=50, burn_in=1, bin=0.1, seed=2)
     assert abs(rec['counts']['n'].sum() / (0.5 * 2.0 * rec['T'] * 50) - 1) < 0.05

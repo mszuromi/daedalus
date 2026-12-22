@@ -1,5 +1,5 @@
-"""Noise library, round 2 (item 48): the finite-moment Levy sources / jump laws / composites of api/noise.py
-and their samplers (api/noise_samplers.py).
+"""Noise library, round 2 (item 48): the finite-moment Levy sources / jump laws / composites of daedalus/api/noise.py
+and their samplers (daedalus/api/noise_samplers.py).
 
 A  every CGF: cumulant rates (orders 1-4) against independent closed forms, action round trip, domain errors;
 B  every sampler: sample cumulants / jump moments against the exact values (fixed seeds, batch standard errors);
@@ -14,11 +14,11 @@ import pytest
 pytest.importorskip('sage.all')
 from sage.all import SR                                                          # noqa: E402
 
-import api.compute as AC                                                         # noqa: E402
-import api.noise as N                                                            # noqa: E402
-from api.noise import NoiseError                                                 # noqa: E402
-from api.noise_samplers import euler_ou_cumulant, simulate_ou_paths              # noqa: E402
-from api.sde import SDE, SDEError                                                # noqa: E402
+import daedalus.api.compute as AC                                                         # noqa: E402
+import daedalus.api.noise as N                                                            # noqa: E402
+from daedalus.api.noise import NoiseError                                                 # noqa: E402
+from daedalus.api.noise_samplers import euler_ou_cumulant, simulate_ou_paths              # noqa: E402
+from daedalus.api.sde import SDE, SDEError                                                # noqa: E402
 from tests.test_sde_frontend import _same, _to_sr                                # noqa: E402
 
 M4 = (1, 2, 3, 4)
@@ -57,14 +57,14 @@ def _nbp(r, p):
 
 
 SOURCES = {
-    'vg': (lambda: N.VarianceGamma(0.1, 0.3, 0.5, drift=0.05), _vg(0.1, 0.3, 0.5, 0.05)),
-    'nig': (lambda: N.NormalInverseGaussian(2, 0.5, 1.2, mu=0.1), _nig(2, 0.5, 1.2, 0.1)),
+    'vg': (lambda: N.VarianceGamma(0.1, 0.3, 0.5, loc=0.05), _vg(0.1, 0.3, 0.5, 0.05)),
+    'nig': (lambda: N.NormalInverseGaussian(2, 0.5, 1.2, loc=0.1), _nig(2, 0.5, 1.2, 0.1)),
     'cgmy_half': (lambda: N.CGMY(1, 2, 3, '1/2'), _cgmy(1, 2, 3, 0.5)),
     'cgmy_neg': (lambda: N.CGMY(1, 2, 3, '-1/2'), _cgmy(1, 2, 3, -0.5)),
     'cgmy_32': (lambda: N.CGMY(1, 2, 3, '3/2'), _cgmy(1, 2, 3, 1.5)),
     'ts_sub': (lambda: N.TemperedStableSubordinator('1/2', 1, 2),
                {m: gamma(m - 0.5) * 2 ** (0.5 - m) for m in M4}),
-    'meixner': (lambda: N.Meixner(1, 0.3, 1, mu=0.1), _meixner(1, 0.3, 1, 0.1)),
+    'meixner': (lambda: N.Meixner(1, 0.3, 1, loc=0.1), _meixner(1, 0.3, 1, 0.1)),
     'meixner_neg': (lambda: N.Meixner('3/2', -0.5, 2), _meixner(1.5, -0.5, 2, 0)),
     'bilateral_gamma': (lambda: N.BilateralGamma(1, 2, 3, 4),
                         {m: factorial(m - 1) * (1 / 2 ** m + (-1) ** m * 3 / 4 ** m) for m in M4}),
@@ -90,7 +90,7 @@ def test_source_cumulants_match_closed_forms(name):
 def test_symbolic_cumulants():
     """exact symbolic identities for the algebraic families."""
     mu, s, nu, d = (SR.var(n) for n in ('mu', 's', 'nu', 'd'))
-    vg = N.VarianceGamma('mu', 's', 'nu', drift='d')
+    vg = N.VarianceGamma('mu', 's', 'nu', loc='d')
     for m, ref in _vg(mu, s, nu, d).items():
         assert _same(vg.cumulant(m), ref)
     a, b, dl = (SR.var(n) for n in ('a', 'b', 'dl'))
@@ -347,7 +347,7 @@ def test_sampler_edge_cases():
 
 def test_meixner_inversion_table_is_accurate():
     """deterministic check of the inversion table (no sampling noise): moments of the tabulated law."""
-    from api.noise_samplers import _meixner_table
+    from daedalus.api.noise_samplers import _meixner_table
     for alpha, beta, d in ((1.0, 0.3, 1.0), (1.0, -0.5, 0.05), (2.0, 0.9, 7.0)):
         cdf, z = _meixner_table(alpha, beta, d)
         pdf_mass = np.diff(cdf)
@@ -454,7 +454,7 @@ def test_sum_operator_and_flattening():
 
 
 def test_config_accepts_new_source_types():
-    from api.config_run import SDE_NOISE_TYPES
+    from daedalus.api.config_run import SDE_NOISE_TYPES
     assert {'VarianceGamma', 'CGMY', 'Meixner', 'NormalInverseGaussian'} <= set(SDE_NOISE_TYPES)
 
 

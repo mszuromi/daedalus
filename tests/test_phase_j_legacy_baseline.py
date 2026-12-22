@@ -223,6 +223,15 @@ def _counter_matches(key, got, want):
     return got == want
 
 
+#: Tracked zoo entries without a frozen baseline value: their model became a
+#: tracked file after the pre-M1 freeze (the baseline is regenerated on the
+#: pre-M1 code only).  Values pinned in tests/test_final_decisions.py.
+_ADDED_AFTER_FREEZE = {
+    'ou_quartic_coupled-k2-l2-xx': 'tracked model since Oct 2026 (W2)',
+    'ou_quartic_coupled-k2-l2-xy': 'tracked model since Oct 2026 (W2)',
+}
+
+
 @pytest.fixture(scope='module')
 def baseline():
     if not os.path.exists(Z.TRACKED_NPZ):
@@ -261,8 +270,10 @@ def test_baseline_loads_and_is_consistent(baseline):
     entries = meta['entries']
     tracked_zoo = [e['name'] for e in Z.all_entries(include_local=False)
                    if Z.destination(e) == 'tracked']
-    # every tracked zoo entry is recorded (possibly as TIMEOUT/ERR)
-    missing = sorted(set(tracked_zoo) - set(entries))
+    # every tracked zoo entry is recorded (possibly as TIMEOUT/ERR), except
+    # the entries whose model became tracked after the freeze (no pre-M1
+    # value exists to record; their values are pinned elsewhere)
+    missing = sorted(set(tracked_zoo) - set(entries) - set(_ADDED_AFTER_FREEZE))
     assert not missing, f'zoo entries absent from the baseline: {missing}'
     # nothing local-only leaked into the tracked file: neither a zoo entry
     # routed to the local file nor an entry of a local extra-zoo file
@@ -301,8 +312,8 @@ def _baseline_cache_state(entry):
     like every cache root).  Spatial entries do not use them."""
     if entry.get('kind') == 'spatial':
         return True
-    from api._diagrams import PREDIAGRAM_CACHE_ROOT
-    from engine.enumeration.prediagram_cache import v1_exists
+    from daedalus.api._diagrams import PREDIAGRAM_CACHE_ROOT
+    from daedalus.engine.enumeration.prediagram_cache import v1_exists
     return all(v1_exists(PREDIAGRAM_CACHE_ROOT, entry['k'], ell)
                for ell in range(int(entry['max_ell']) + 1))
 
@@ -326,7 +337,7 @@ def _reproduce(baseline, name, mode, monkeypatch):
     if s is None or s['status'] != 'ok':
         pytest.fail(f'{name}: no ok baseline entry ({s and s["status"]})')
     # the pre-M1 baseline samples the k = 2 τ = 0 point at −1e−6 (the
-    # convention until Oct 2026, ``api.compute._tau0_mode``)
+    # convention until Oct 2026, ``daedalus.api.compute._tau0_mode``)
     monkeypatch.setenv('DAEDALUS_TAU0', 'nudge')
     assert mode == 'default', mode
     assert s.get('m1_expected') != 'moves' and name not in _MOVERS, name

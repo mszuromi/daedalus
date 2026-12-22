@@ -31,11 +31,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up SageMath 10.8 + extras (conda)
+      - name: Set up SageMath 10.9 + extras (conda)
         uses: mamba-org/setup-micromamba@v1
         with:
           environment-file: environment.yml
           cache-environment: true
+
+      # the last digits of the ill-conditioned Pade-16 tests depend on the
+      # runner's CPU and BLAS kernel; record them so a drift can be attributed
+      - name: Runner CPU and BLAS
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200 || true
+          python -c "import numpy; numpy.show_config()" 2>/dev/null | grep -iA3 'blas' | head -20 || true
+          python -c "import threadpoolctl, json; print(json.dumps(threadpoolctl.threadpool_info(), indent=1))" 2>/dev/null || true
 
       - name: Select this shard's files
         run: |
@@ -62,11 +70,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up SageMath 10.8 + extras (conda)
+      - name: Set up SageMath 10.9 + extras (conda)
         uses: mamba-org/setup-micromamba@v1
         with:
           environment-file: environment.yml
           cache-environment: true
 
+      # At the default memory budget the package's guard refuses some of
+      # these runs; tests/conftest.py reports such a refusal as a skip.
       - name: Run the bigmem tests (one at a time)
         run: python -m pytest tests/ -q -m bigmem --durations=0

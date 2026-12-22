@@ -19,11 +19,11 @@ import numpy as np
 import pytest
 
 pytest.importorskip('sage.all')
-from api.theory import TemporalTheoryBuilder                      # noqa: E402
-import api.compute as AC                                          # noqa: E402
+from daedalus.api.theory import TemporalTheoryBuilder                      # noqa: E402
+import daedalus.api.compute as AC                                          # noqa: E402
 import tests._ito_moments as im                                   # noqa: E402
-from engine.integration.time_domain import final_integral as FI   # noqa: E402
-from engine.integration.time_domain import statespace as SS       # noqa: E402
+from daedalus.engine.integration.time_domain import final_integral as FI   # noqa: E402
+from daedalus.engine.integration.time_domain import statespace as SS       # noqa: E402
 
 
 # ── the multi-time moment oracle ─────────────────────────────────────────────
@@ -114,7 +114,7 @@ def _ou_cubic():
             .parameter('mu', default=1.0, domain='positive').parameter('eps', default=0.02, domain='positive')
             .parameter('D', default=1.0, domain='positive')
             .set_action_text('xt*((Dt+mu)*x + eps*x^3) - D*xt^2')
-            .equation(lhs='(Dt+mu)*x', rhs='-eps*x^3')
+            .mf_residual(lhs='(Dt+mu)*x', rhs='-eps*x^3')
             .stability_analysis(True).build())
 
 
@@ -124,7 +124,7 @@ def _quadratic():
             .parameter('mu', default=1.0, domain='positive').parameter('q', default=0.1, domain='real')
             .parameter('D', default=1.0, domain='positive')
             .set_action_text('xt*((Dt+mu)*x + q*x^2) - D*xt^2')
-            .equation(lhs='(Dt+mu)*x', rhs='-q*x^2')
+            .mf_residual(lhs='(Dt+mu)*x', rhs='-q*x^2')
             .stability_analysis(True).build())
 
 
@@ -135,8 +135,8 @@ def _colored_embedded():
             .parameter('mu', default=1.0, domain='positive').parameter('gam', default=0.5, domain='positive')
             .parameter('eps', default=0.05, domain='positive').parameter('D', default=1.0, domain='positive')
             .set_action_text('xt*((Dt+mu)*x + eps*x^3 - y) + yt*((Dt+gam)*y) - D*yt^2')
-            .equation(lhs='(Dt+mu)*x', rhs='-eps*x^3 + y')
-            .equation(lhs='(Dt+gam)*y', rhs='0')
+            .mf_residual(lhs='(Dt+mu)*x', rhs='-eps*x^3 + y')
+            .mf_residual(lhs='(Dt+gam)*y', rhs='0')
             .stability_analysis(True).build())
 
 
@@ -149,8 +149,8 @@ def _coupled_cubic():
             .parameter('J1', default=0.5, domain='real').parameter('J2', default=0.3, domain='real')
             .parameter('D1', default=1.0, domain='positive').parameter('D2', default=0.6, domain='positive')
             .set_action_text('xt*((Dt+mu1)*x + eps*x^3 - J1*y) - D1*xt^2 + yt*((Dt+mu2)*y - J2*x) - D2*yt^2')
-            .equation(lhs='(Dt+mu1)*x', rhs='-eps*x^3 + J1*y')
-            .equation(lhs='(Dt+mu2)*y', rhs='J2*x')
+            .mf_residual(lhs='(Dt+mu1)*x', rhs='-eps*x^3 + J1*y')
+            .mf_residual(lhs='(Dt+mu2)*y', rhs='J2*x')
             .stability_analysis(True).build())
 
 
@@ -433,8 +433,8 @@ def test_threads_do_not_leak_the_bound():
 
 def test_every_stored_callable_is_the_switch_on_one():
     """Review finding: the closures kept in ``phase_j_by_ell`` used to evaluate the stationary integrals."""
-    from api import me_output
-    from api.save import save_npz
+    from daedalus.api import me_output
+    from daedalus.api.save import save_npz
     T = [[1.0, 1.0], [1.0, 2.0]]
     res = _run(_ou_cubic(), 2, 1, [X, X], OU_P, 0.0, T)
     for ell in (0, 1):
@@ -453,10 +453,10 @@ def test_every_stored_callable_is_the_switch_on_one():
         me_output.slice_me(res)
     with pytest.raises(NotImplementedError, match='C_times'):
         save_npz(res, 'never_written.npz')
-    from api.report import generate_report
+    from daedalus.api.report import generate_report
     with pytest.raises(NotImplementedError, match='C_times'):
         generate_report(_ou_cubic(), 2, output_pdf='never_written.pdf', result=res)
-    from api.symbolic_out import tree_covariance_from_result, SymbolicOutError
+    from daedalus.api.symbolic_out import tree_covariance_from_result, SymbolicOutError
     with pytest.raises(SymbolicOutError, match='switch-on'):
         tree_covariance_from_result(res, model=_ou_cubic())
 
@@ -478,7 +478,7 @@ def _cgf_model(kernel):
             .parameter('D', default=1.0, domain='positive').parameter('tauc', default=1.0, domain='positive')
             .declare_cgf_term('CXX', response_legs=['xt', 'xt'], order=2, coefficient='2*D/tauc', kernel=kernel)
             .set_action_text('xt*((Dt+mu)*x + eps*x^3)')
-            .equation(lhs='(Dt+mu)*x', rhs='-eps*x^3')
+            .mf_residual(lhs='(Dt+mu)*x', rhs='-eps*x^3')
             .stability_analysis(True).build())
 
 
@@ -506,17 +506,21 @@ def test_non_markov_noise_kernel_refuses_t_min():
     assert FI.PHASE_J_T_MIN == float('-inf') and not SS.switch_on_active()
 
 
-def test_delay_kernel_model_refuses_t_min():
-    """The delay driver (api.delay: exact stationary tree, Pade-order search) is stationary: refused."""
-    from api.noise import Gaussian
-    from api.sde import SDE
+def test_delay_kernel_model_runs_under_t_min():
+    """A delay kernel is computed with the Pade tree and loops (tests/test_delay_switch_on.py has the
+    references); ``initial_covariance`` stays refused there."""
+    from daedalus.api.noise import Gaussian
+    from daedalus.api.sde import SDE
     model = (SDE('delayed OU (switch-on)').parameter('a', default=1.0).parameter('c', default=-0.5)
              .parameter('d', default=0.5, domain='positive').parameter('D', default=0.1).field('x')
              .drift('x', '-a*x + c*x(t - d)')
              .noise('xi', Gaussian(var='2*D'), couples={'x': 1}).build())
-    with pytest.raises(SS.SwitchOnUnsupported, match='delay'):
-        AC.compute_cumulants(model, k=2, max_ell=0, external_fields=[('x', 1), ('x', 1)], t_min=0.0,
-                             times=[[1.0, 1.0]], use_cache=False, parallel=False, verbose=False)
+    kw = dict(k=2, max_ell=0, external_fields=[('x', 1), ('x', 1)], t_min=0.0, times=[[1.0, 1.0]],
+              use_cache=False, parallel=False, verbose=False)
+    r = AC.compute_cumulants(model, delay={'order': 4}, **kw)
+    assert r['delay']['tree'] == 'pade' and np.isfinite(np.real(r['C_times'])).all()
+    with pytest.raises(SS.SwitchOnUnsupported, match='initial_covariance'):
+        AC.compute_cumulants(model, initial_covariance=np.eye(1), **kw)
 
 
 @pytest.mark.parametrize('kw, exc, match', [
@@ -557,7 +561,7 @@ def test_initial_state_needs_identity_response():
              .parameter('mu', default=1.0, domain='positive').parameter('c', default=2.0, domain='positive')
              .parameter('D', default=1.0, domain='positive')
              .set_action_text('xt*((c*Dt + mu)*x) - D*xt^2')
-             .equation(lhs='(c*Dt + mu)*x', rhs='0')
+             .mf_residual(lhs='(c*Dt + mu)*x', rhs='0')
              .stability_analysis(True).build())
     with pytest.raises(ValueError, match='identity'):
         _run(model, 2, 0, [X, X], {'mu': 1.0, 'c': 2.0, 'D': 1.0}, 0.0, [[1.0, 1.0]],

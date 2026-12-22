@@ -19,7 +19,6 @@ Checks:
 """
 import os
 import random
-import time
 
 import pytest
 
@@ -27,8 +26,9 @@ sage = pytest.importorskip('sage.all')
 from sage.all import (SR, RealField, PolynomialRing, taylor, exp, log, sin,
                       cos, tanh, function, heaviside, sqrt, assume, forget)
 
-import engine.core.field_theory as F
-from api.model import TemporalModelBuilder
+import daedalus.engine.core.field_theory as F
+from daedalus.api.model import TemporalModelBuilder
+from tests._cputime import CpuClock  # noqa: E402
 
 _SIG = {'exp': '(1/(1+exp({u})))',
         # Taylor polynomial of 1/(1+exp(u)) at u = 0, exact through u^4
@@ -48,8 +48,8 @@ def _model(form='exp'):
             .physical_field('y', population='pop')
             .parameter('qamp', default=0.3, domain='positive')
             .set_action_text(action)
-            .equation(lhs='(Dt+1)*x[i]', rhs=f'x[i] - {f1}', population='pop')
-            .equation(lhs='(Dt+1)*y[i]', rhs=f'y[i] - {f2}', population='pop')
+            .mf_residual(lhs='(Dt+1)*x[i]', rhs=f'x[i] - {f1}', population='pop')
+            .mf_residual(lhs='(Dt+1)*y[i]', rhs=f'y[i] - {f2}', population='pop')
             .build())
 
 
@@ -105,7 +105,7 @@ def test_matches_hand_expanded_polynomial_form(order, monkeypatch):
 
 
 def test_retired_legacy_switch_warns_and_changes_nothing(monkeypatch):
-    from engine import _env
+    from daedalus.engine import _env
     order = 2
     model = _model('exp')
     tn = _table(_expand(model, order, monkeypatch=monkeypatch))
@@ -145,9 +145,9 @@ def test_equals_legacy_taylor_order3(monkeypatch):
 
 def test_time_budget_order4(monkeypatch):
     model = _model('exp')
-    t0 = time.perf_counter()
+    clock = CpuClock()
     ft = _expand(model, 4, monkeypatch=monkeypatch)
-    dt = time.perf_counter() - t0
+    dt = clock.elapsed()
     assert sum(len(p.dict()) for p in ft._by_tp.values()) == 36
     assert dt < 60.0, f'expand at taylor_order 4 took {dt:.1f} s'
 
@@ -155,7 +155,7 @@ def test_time_budget_order4(monkeypatch):
 def test_expand_cache_roundtrip_fast(monkeypatch, tmp_path):
     """Loading the cached expansion re-tests every coefficient; with the
     legacy ``R(dict)`` that was ~100 s on a model like this one."""
-    from api import _expand_cache as EC
+    from daedalus.api import _expand_cache as EC
     monkeypatch.chdir(tmp_path)
     model = _model('exp')
     ft = _expand(model, 4, monkeypatch=monkeypatch)
@@ -163,9 +163,9 @@ def test_expand_cache_roundtrip_fast(monkeypatch, tmp_path):
     for target in (4, 3):
         ft2 = F.FieldTheory(model, taylor_order=target)
         EC.prepare_for_load(ft2)
-        t0 = time.perf_counter()
+        clock = CpuClock()
         assert EC.load_expand(model, ft2, target_order=target, cached_order=4)
-        assert time.perf_counter() - t0 < 30.0
+        assert clock.elapsed() < 30.0
         for key, poly in ft2._by_tp.items():
             ref = ft._by_tp[key].dict()
             assert list(poly.dict()) == list(ref)

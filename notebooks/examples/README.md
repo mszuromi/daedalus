@@ -7,7 +7,7 @@ correlated / point-process noise.
 Each example follows the same three steps:
 
 1. **The model** — `dd.load_model(...)` + `dd.describe_model(...)` print the structure (the delay
-   examples declare their model inline with the SDE front end, `api.sde.SDE`, and print it with `show()`).
+   examples declare their model inline with the SDE front end, `daedalus.api.sde.SDE`, and print it with `show()`).
 2. **The pipeline → cumulants** — one `dd.run(...)` drives the chain (enumerate → propagator →
    mean-field → loop integrals → cumulant); the plot is the model alone.
 3. **Independent simulation** — a from-scratch simulator overlaid on the pipeline curve as an
@@ -42,7 +42,7 @@ Each example loads its model by name (`dd.load_model(...)`) and overlays a match
 simulator. The simulators are deliberately shared where the physics is the same — one OU
 simulator serves all three OU notebooks.
 
-| Notebook | model (`models/…`) | simulator (`simulations/…`) |
+| Notebook | model (`daedalus/models/…`) | simulator (`daedalus/simulations/…`) |
 |---|---|---|
 | `OU_quartic_white` | `ou_quartic` | `ou_langevin_sim_numba` |
 | `OU_sextic_white` | `ou_sextic` | `ou_langevin_sim_numba` |
@@ -65,5 +65,5 @@ simulator serves all three OU notebooks.
   cells (see the top-level [README](../../README.md)).
 
 - **Models written as SDEs.** The earlier examples load models written as hand-written actions
-  (`models/*.model.py`); the same models can be declared with the SDE front end (see the
+  (`daedalus/models/*.model.py`); the same models can be declared with the SDE front end (see the
   [tutorials](../tutorials/)), which derives the identical action.

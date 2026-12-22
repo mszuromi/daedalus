@@ -1,4 +1,4 @@
-"""Tests for ``api/symbolic_out.py``: symbolic tree-level covariance
+"""Tests for ``daedalus/api/symbolic_out.py``: symbolic tree-level covariance
 ``C0(omega) = G D G^dagger`` in the Fourier domain, its exports, the kernel
 pairing and the error paths.  Stage C1 of the internal SDE/δ feature plan (not distributed).
 
@@ -24,8 +24,8 @@ sys.path.insert(0, os.path.abspath(
     os.path.join(os.path.dirname(__file__), '..', 'notebooks')))
 
 import daedalus as dd  # noqa: E402
-from api import symbolic_out as so  # noqa: E402
-from api.compute import compute_cumulants  # noqa: E402
+from daedalus.api import symbolic_out as so  # noqa: E402
+from daedalus.api.compute import compute_cumulants  # noqa: E402
 
 warnings.filterwarnings('ignore')
 
@@ -467,6 +467,26 @@ def test_D_non_rational_propagator_names_the_offender():
         so.tree_covariance_from_matrices(None, Dm, w, K=K2)
 
 
+def test_D_kernel_real_in_s_is_accepted_complex_is_refused():
+    """An alpha-kernel image written as ``I k / (I w^2 T^2 + 2 w T - I)`` is
+    the real ``-k / (1 + s T)^2`` in ``s = i omega``; without the ``I`` in the
+    numerator it is complex in ``s`` and stays refused."""
+    w, mu, k, T = var('omega'), var('mu'), var('k'), var('T')
+    from sage.all import matrix
+    Dm = matrix(SR, [[2]])
+    alpha = I * k / (I * w**2 * T**2 + 2 * w * T - I)
+    cov = so.tree_covariance_from_matrices(None, Dm, w, K=matrix(SR, [[mu + I * w + alpha]]))
+    ref = 1 / (mu + I * w - k / (1 + I * w * T) ** 2)
+    vals = {mu: 1.3, k: 0.4, T: 0.7}
+    for om in (0.0, 0.6, 2.1):
+        got = complex(cov.G[0, 0].subs(vals).subs({w: om}).n())
+        assert abs(got - complex(ref.subs(vals).subs({w: om}).n())) < 1e-13
+    assert so._real_in_s(alpha.subs({w: -I * var('s')})).has(I) is False
+    for bad in (k / (I * w**2 * T**2 + 2 * w * T - I), I * k):
+        with pytest.raises(so.NonRationalPropagatorError, match='complex'):
+            so.tree_covariance_from_matrices(None, Dm, w, K=matrix(SR, [[mu + I * w + bad]]))
+
+
 def test_D_inconsistent_inputs_are_refused():
     w, mu = var('omega'), var('mu')
     from sage.all import matrix
@@ -544,12 +564,12 @@ def test_D_residue_refusals():
 def test_noise_extraction_non_local_kernel_is_refused():
     """A NoiseSourceType (cumulant kernel not Markov-embedded) has no Fourier
     noise *matrix*; refuse with a specific message."""
-    from engine.core.vertices import NoiseSourceType
+    from daedalus.engine.core.vertices import NoiseSourceType
     from unittest import mock
     m, mod = dd.load_model('ou_quartic')
     ft = so._expanded_theory(m, 2, False, False)
     fake = [NoiseSourceType(SR(1), [('xt', 1), ('xt', 1)], (2, 0), [])]
-    with mock.patch('engine.core.vertices.extract_source_types',
+    with mock.patch('daedalus.engine.core.vertices.extract_source_types',
                     return_value=fake):
         with pytest.raises(so.UnsupportedModelError, match='non-local'):
             so.noise_matrix_from_theory(ft, m)

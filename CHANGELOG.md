@@ -6,12 +6,2223 @@ in the git history.
 
 Entries that change numbers list every public model whose results moved, with
 values before and after. "Before" is the code immediately before the change,
-which still used the 0.1.0 rules; `DAEDALUS_PHASE_J_LEGACY=1` reproduces it.
+which still used the 0.1.0 rules. (The `DAEDALUS_PHASE_J_LEGACY` switch that
+reproduced it was retired in 0.3.0; those numbers survive as frozen test baselines.)
 "After" is the new default.
 
-### Unreleased
+## 0.4.0 (2026-10-27)
 
-#### Changed: macOS never forks; `DAEDALUS_PARALLEL=0` kill switch; the OBJC fork-safety flag is never set
+**Breaking changes (each has a one-release deprecation path):**
+
+- **One `daedalus` package.** `api`, `engine`, `simulations` and the shipped `models/` now live under `daedalus/`. `import daedalus as dd` is unchanged. The old top-level names `import api`, `import engine.<...>` and `import simulations.<...>` still work for this release. They give the same module objects, with one `DeprecationWarning` per name. Old pickles load once `daedalus` is imported. Install from PyPI with `sage -pip install daedalus-msrjd`; the import name stays `daedalus`.
+- **`dd.Kernel` is now the kernel-shape builder** (`Kernel.exponential`, `Kernel.alpha`, `Kernel.delay`, `Kernel.gaussian`). The old alias of `PairingKernel` is removed; use `dd.PairingKernel`.
+- **One name per concept.** Five other spellings change and warn once:
+  - `mf_residual` (was the builder's `.equation`);
+  - `point_process(jump_size=)`;
+  - `parameter(indexed_by=)`;
+  - `loc=` for `NormalInverseGaussian`, `Meixner` and `VarianceGamma`;
+  - the wording "cumulant order".
+
+**No numbers move.** Every tracked model, Phase J zoo entry and frozen baseline gives the same values as 0.3.3.
+
+**New:**
+- Resummation now covers:
+  - Gaussian expectations over the nonlinear fields only;
+  - the screened series at k = 1 (the resummed mean);
+  - automatic embedding of rational kernels and Padé-approximated hard delays;
+  - exogenous inputs through kernels.
+- Gaussian-jittered exogenous inputs (`Kernel.gaussian`).
+- SDE front end: delayed fields `x(t - d)`, `connectivity`, `observable` and the text form `to_text` / `from_text`.
+- Switch-on transients (`t_min`) with delay kernels.
+- `python -m daedalus run config.yaml`.
+- `DAEDALUS_MODELS_PATH`.
+
+**Fixed:**
+- A mean-field sector check that refused a valid saddle whose closed form has a pole.
+- Conserved noise is now refused with its reason in every form.
+- mpmath >= 1.4 deprecation warnings.
+- On Linux, the automatic Phase J method no longer forks.
+
+Entries below are newest first, with the package move on top.
+
+### One `daedalus` package: `api`, `engine`, `simulations` and `models` move under it
+
+The library used to install three generic top-level packages (`api`, `engine`, `simulations`) next to a
+`daedalus.py` module. Those names clash with other packages in a shared `site-packages`, which blocked a PyPI
+release. Everything is now one package: `daedalus/__init__.py` is the former `daedalus.py` (`import daedalus as dd`
+is unchanged), and the library lives in `daedalus.api`, `daedalus.engine` and `daedalus.simulations`. The shipped
+model files are now in `daedalus/models/`. The PyPI distribution is named `daedalus-msrjd`
+(`sage -pip install daedalus-msrjd`); the import name stays `daedalus`.
+
+- **Deprecated old names, for one release.** `import api`, `import engine.<...>` and `import simulations.<...>` still
+  work, with one `DeprecationWarning` per name, and give the same module objects as `daedalus.<...>` (no second copy:
+  module state, classes and exceptions are shared). Old pickles and caches that name `engine.*` / `api.*` classes
+  still load once `daedalus` has been imported (a bare `pickle.load` in a fresh process does not import it, so `import
+  daedalus` first; the package's own loaders do). The modules keep their own `__spec__`, so `importlib.reload` and
+  autoreload work. A user's own top-level `api` / `engine` / `simulations` package always takes precedence (a bare
+  folder of that name does not count). In a source checkout, the top-level `api/`, `engine/` and `simulations/`
+  folders now hold only a forwarding `__init__.py` and are not installed; a local module git does not track in one of
+  them (`simulations/my_sim.py`) still imports under its old name.
+- **Model files.** `dd.load_model(name)` / `dd.list_models()` search, in order: the directories in the new
+  `DAEDALUS_MODELS_PATH` (separated like `PATH`), a clone's top-level `models/` folder (your own local model files
+  keep loading after the tracked ones moved), then the shipped `daedalus/models/`. A name found in two places
+  warns, and the first one wins. `load_model` also accepts a path to a `*.model.py` file. New: `dd.model_dirs()`,
+  `dd.MODELS_PATH_ENV`, `dd.PACKAGE_DIR`. `dd.MODELS_DIR` is now the shipped `daedalus/models/`, and
+  `dd.REPO_ROOT` is the folder that holds the package (the clone's root).
+- **Installed package.** The shipped prediagram cells, their manifests, the model files and the Cython sources
+  are package data, found through `importlib.resources`. pyximport builds the compiled enumerator into
+  `<clone>/.pyxbld` as before, or into `~/.cache/daedalus/pyxbld` for an installed package (override:
+  `DAEDALUS_BUILD_DIR`). It recompiles once after this change, because the module names changed.
+  `python -m daedalus run config.yaml` now works through `daedalus/__main__.py`. `import daedalus` no longer
+  imports `matplotlib.pyplot`; it is imported when a plot is first drawn.
+- **Generated model files** (`ModelUI`, `model_serialize`) now write `from daedalus.api.model import ...`. The
+  `ModelUI` Load list shows the models of every model directory (the shipped ones included), not only its save
+  folder.
+- **Tests.** `tests/test_namespace_compat.py` covers the alias (identity, one warning per name, a user's own `api`
+  package wins, old pickles, the forwarding folders), the packaging config (only `daedalus*`; every tracked data
+  file under `daedalus/` is listed as package data), the Sage-free and pyplot-free spawn-worker import,
+  `python -m daedalus`, and the model search path. The tests that walk the source tree (ticket-number guard, OBJC
+  fork-safety guard, error-class hierarchy) now assert a minimum number of files scanned, so a later move cannot
+  silently empty them.
+- No numbers move. 21 Phase J zoo entries (`tests/tools/phase_j_zoo_baseline.py`: OU quartic k = 2 to ℓ = 3, k = 3
+  and k = 4 to ℓ = 2, coupled and colored OU, spike reset, quadratic-exponential, linear Hawkes, multi-population,
+  delta spikes, dendritic, quadratic Hawkes alpha, spatial ℓ ≤ 1) give equal values, counters and diagram sources
+  before and after the move, and the same three refusals. `dd.run` on `ou_quartic` from an installed wheel matches
+  main byte for byte. Zoo records now show `daedalus/models/<name>.model.py` as the model path, and a new model
+  file hash (only its import line changed).
+
+### Conserved noise `div(eta)`: refused with the reason, in every form; two DeprecationWarnings removed
+
+- **Conserved noise** (the divergence of a white vector noise, noise spectrum `var |q|^2`, the noise of Model B) is
+  refused, and each refusal now says why: the spatial integrator takes momentum-independent noise only (its tree heat
+  kernels and its loop integral carry one constant noise vertex per correlation line), and the Model B dynamics
+  conserved noise belongs to also need the `k^4` propagator of `lap(lap(u))` and the conserved vertex `lap(u^3)`,
+  which the spatial pipeline refuses as well. The reason (`engine.integration.spatial.CONSERVED_NOISE_WHY`) is given by
+  `Gaussian(space='conserved')` (before: "not supported yet"; also on its line of a YAML `sde:` block), an operator in
+  a noise coefficient of an SPDE (before: only "operators act in the equations"), `div(eta)` / `grad` / `nabla` in an
+  SPDE (before: "declare the function"), an operator on a response field in `extra_action` (before: "acts on no
+  field"), `lap(dW)` in a paper-style equation (before: "has no differential"), and a hand-written action whose
+  response-field quadratic term holds a Laplacian, at every spatial driver (before: "momentum-dependent noise is not
+  supported by the spatial white-noise extractors"). Documented in `api/sde.py`, `api/noise.py`, the README and
+  `docs/spatial_pipeline.md`. No model or number changes; temporal models keep their messages.
+- **mpmath >= 1.4**: the pole root finder (`api._pole_clusters`) and the residue certificate (`api._propagator`) passed
+  descending coefficients to `mp.polyroots` / `mp.polyval` without `asc=`, which warns (`DeprecationWarning`) on every
+  pole-route and delay run. They now pass ascending coefficients with `asc=True` where mpmath takes it (older releases:
+  the descending call as before); the roots and values are the same numbers.
+- `tests/_sde_model_catalogue.py` uses `into=` / `as_field=` (was the deprecated `couples=` / `expose=`); the models
+  are unchanged.
+- Tests (`tests/test_sde_conserved_noise.py`): each form above refuses with the reason; temporal models keep the old
+  hints; the noise extractor keeps its old message for a missing value and returns white noise unchanged; the
+  hand-written conserved action is refused at the k = 2 tree, the k = 2 one-loop and the k = 3 drivers. The mpmath
+  helpers give the roots and values of the descending call with every warning an error.
+
+### Resummation: exogenous inputs (point processes, exposed noise, Gaussian jitter) through kernels
+
+A point process, or a noise source exposed as a field (`as_field=`), is a field without dynamics (`n = noise`), so the
+closure refused it ("singular Dt pencil") and a Poisson input through a synaptic kernel had to be written by hand, the
+jumps driving the first filter stage. The closure now eliminates the input: its rate is the mean drive (the mean-field
+saddle), a rate that depends on the fields is a drift (a Hawkes-type feedback through a kernel, with a linear or
+quadratic rate, works), and its second cumulant is white noise that drives the kernel states directly (the cumulants
+beyond the second are dropped, as everywhere in the closure). The input is not a field of the result
+(`info['kernel_states']['inputs']` names it).
+
+- A Poisson input through an alpha kernel, a Gaussian input exposed as a field (direct and through a kernel), a point
+  process coupled directly and a field-dependent (quadratic) rate through a kernel equal the model written by hand with
+  the filter stages and the jumps (Hartree mean, covariance, lag correlator and spectrum to 1e-12; observed rounding);
+  the screened series (k = 2, order 1) of the Poisson-input model equals the hand model's.
+- A Gaussian-jittered input goes through the rational fit of the density: for the README's jittered Poisson input into a
+  low-pass `v`, the closure's spectrum equals `lam p^2 |w H_tau H_X|^2 exp(-sigma^2 w^2)` within 1e-5 of its maximum and
+  the variance within 1e-5 relative (fit tolerance 1e-6); the mean is `w lam p` exactly.
+- Refused, with the reason: an input that enters a nonlinear term of another equation (`n*v`), an input whose rate holds
+  a kernel (a non-local noise cumulant), an algebraic field that depends on another algebraic field or a time
+  derivative. No number of a model without inputs moves.
+
+### Resummation: kernels and hard delays are embedded automatically
+
+`dd.hartree`, `Config(resum='hartree')` and `Config(resum='screened')` refused every model with a kernel (`Conv`) or a
+delay ("embed the kernel states as fields first"), so a filtered model had to be written stage by stage. A kernel acts
+on the fields linearly, so the closure now embeds it before it runs:
+
+- **Rational kernels** (exponential, alpha, sums of these, any rational frequency image) become linear state fields by
+  the engine's own exact state-space realization of the kernel entry (the one the state-space Phase J route uses, with
+  its diagonal balancing and balanced truncation), not a new embedder. The results are on the model's own fields; the
+  closure on the fields and the states is in `result.full`, the states in `result.info['kernel_states']`. The states
+  are linear, so they add no quadrature dimension. An alpha-synapse `Conv` equals the model written with its two filter
+  stages by hand (Hartree mean, covariance, lag correlator and spectrum to 1e-12; the screened series at k = 2 and
+  k = 1 to 1e-8 at one trial propagator).
+- **Hard delays** go through their Pade approximant. `delay=` (the keys of `Config.delay`) selects the order like the
+  loop path: `n_start`, doubling to `n_max`, the first order that agrees with the one before to `tol` (default 1e-8) in
+  the mean, the covariance and the spectra, with the order cached per model and parameter point (`'search'` /
+  `'replay'`). A target that is not reached is REFUSED (`HartreeError`: the estimate and the orders tried); an order
+  given explicitly is accepted without an estimate. `result.info['delay']` records the order, the estimate and the
+  source, and the advisory `HARTREE_DELAY_PADE` is always set (with the change of the lag correlator, which converges
+  only algebraically). For a linear model with a delay the closure is exact: its spectrum equals the delay spectrum
+  within the reported error (1e-8 relative at order 16). The screened series takes the same `delay=`; with
+  `delay={'order': n, 'tree': 'pade'}` its order 1 at the Hartree mass equals the Hartree curve to 5e-15.
+
+Still refused, by name: non-local noise cumulant kernels (declare the noise through its Markovian embedding), a kernel
+without a frequency image and spatial models. The closure's covariance test now accepts a
+rounding-size negative eigenvalue (a stiff kernel state can be numerically uncontrollable). No number of a model
+without kernels moves (the models of `tests/test_hartree.py` and `tests/test_resum.py` are unchanged).
+
+### Resummation: the screened series at k = 1 (the resummed mean)
+
+`dd.Config(k=1, max_ell=N, resum='screened')` resums the mean of one field, which was refused (`method='screened'`
+accepted `k = 2` only): a rate such as `<phi> = (<v>^2 + Var v) / a` needs the mean as well as the covariance. The
+mean uses the same variational trial propagator, the same order-`N` re-expansion and the same PMS choice as `k = 2`.
+The PMS criterion is the equal-time covariance for either `k` (`observable='trace_cov'` by default), so a `k = 1` run
+and a `k = 2` run of one model at one parameter point share `kappa`, `A_trial` and `Q_trial`; with `k = 1` the scan
+still runs the `k = 2` loop orders to find that propagator. The result has the keys of `k = 2` (`C_tau` is the shift
+about the saddle, with `C_tau_by_order`, `C_tau_spread`, `C_tau_loops`, `C_tau_loops_by_ell` and the
+`resummation` record), plus `mean` and `mean_by_order` (absolute). Against the exact stationary density of
+`dx = (-x + 0.3 x^2 - 0.2 x^3) dt + noise` (exact mean 0.09675), the plain series gives 0.150, 0.0638, 0.1056 at
+`N = 1, 2, 3` and the screened series 0.121, 0.0941, 0.0965; at `g = 1` (exact 2.608) the plain order 3 is 4.72 and
+the screened 2.02. `spectra=` and `covariance=` are refused at `k = 1`; `k >= 3`, kernels, delays, spatial models and
+derivative vertices are refused as before. `k = 2` results are unchanged. `api.resum.screened` takes `k=2`;
+`check_config` takes `spectra=`.
+
+### Resummation: Gaussian expectations over the nonlinear fields only
+
+`dd.hartree` (and the screened series built on it) took its Gaussian expectations as a tensor Gauss-Hermite rule over
+EVERY field, so a quadratic-rate model with 13 linear filter stages and two nonlinear voltages (15 fields) was refused
+at 3^15 = 14 348 907 points. A field that enters no drift monomial of degree two or more and no noise term contributes
+through its mean alone; the rule now runs over the fields that DO enter nonlinearly (`result.info['nonlinear_fields']`,
+a field multiplying another field or entering the noise counts), and the same 15-field model solves in about two
+seconds. The new `expectations` option of `dd.hartree` chooses the evaluation: `'quadrature'` (the tensor rule over the
+nonlinear fields, refused above `MAX_QUADRATURE_POINTS` points with a message naming the dimension and its fields),
+`'moments'` (the closed-form Gaussian moments of the polynomial drift and noise: no quadrature, no size limit) or
+`'auto'` (the default: quadrature while the rule has at most 20 000 points, moments beyond). `gaussian_closure` takes
+`nonlinear=` and `moments=` for numeric callables.
+
+No number moves: a model whose fields are all nonlinear runs the same rule bit for bit (the coupled quartic's
+covariance and mean are identical arrays); with linear fields the subspace rule, the moments and the old full-space
+rule agree to 1e-13 (relative to the largest value; checked against the previous release) on the quadratic-rate model with 0, 3 and 6 filter stages, and the 15-field solution
+equals an independent hand-written closure.
+
+### One name per concept: six spelling changes
+
+Six spelling changes. Every old spelling keeps working for one more release with exactly ONE `DeprecationWarning` and
+builds the byte-identical model (tests compare the model signatures, equations and parameters); only the `dd.Kernel`
+alias of `PairingKernel` is removed.
+
+- **`dd.Kernel` is the kernel-shape builder** (`api.delay.Kernel`: `Kernel.exponential('tau')`, `Kernel.delay(d)`).
+  The deprecated alias `Kernel` of `PairingKernel` is removed from `dd` and from `api.symbolic_out`; use
+  `dd.PairingKernel` / `api.symbolic_out.PairingKernel` (unchanged).
+- **`ModelBuilder.mf_residual(lhs=, rhs=, population=)`** declares one residual of the mean-field system. The builder's
+  `.equation(lhs=, rhs=)` is a deprecated alias; `SDE.equation(field, lhs, rhs)` (a field's dynamics) is unchanged. The
+  tracked models, notebooks, docs and the model-file writer use the new name; the model-file reader accepts both.
+- **`point_process(jump_size=)`** is the jump of the spike train at a spike; `size=` is the deprecated name.
+  `population(size=)` (number of units) and `Poisson(size=)` are unchanged.
+- **`parameter(indexed_by=[...])`** is the one way to name the indexing. `indexed=True` / `'vector'` / `'matrix'` stays as
+  the shorthand for the model's single population; with several named populations it is ambiguous, `build()` warns once
+  per parameter (it will be refused in a later release).
+- **Wording:** "correlator order" is "cumulant order" in the docs, notebooks and messages (function names such as
+  `compute_spatial_correlator_*` keep theirs).
+- **Noise vocabulary:** the location parameter is `loc=`: `NormalInverseGaussian(alpha, beta, delta, loc)`,
+  `Meixner(alpha, beta, delta, loc)` (was `mu=`) and `VarianceGamma(mu, sigma, nu, loc)` (was `drift=`; `mu` stays: it is
+  the drift of the Brownian motion on the gamma clock, not the location). Inline YAML `sde:` noise blocks accept the old
+  keys with the same warning. `mu` / `sigma` remain in `GaussianJump` and `LogNormal` (and `VarianceGamma`'s `mu`, `sigma`).
+- No numbers move.
+
+### Mean-field sector check: a saddle whose closed form has a pole at the default point
+
+`MasterEquation.to_sde()` of a process with a rate like `mu*x + c*x*(x - 1)` (and `a + b*x`) failed
+`FieldTheory.expand()` with "the MF action sector is non-zero at the saddle" at default parameters where the linear part
+of the drift cancels (`mu = b + c`, restoring coefficient exactly 0). The saddle (`x* = sqrt(a/c)`) was fine: the check
+substitutes a symbolic form of the saddle that divides by that coefficient, the substituted coefficient could not be
+evaluated (`N/A`), and an unevaluable check counted as a failure.
+
+- **Fix.** When the substituted coefficient cannot be evaluated, the numerical check evaluates the coefficient before
+  the substitution at the solver's numerical saddle (the same quantity, without the pole). A model whose saddle is wrong
+  is still refused (`tests/test_leftovers_39.py`, `tests/test_mf_saddle_fixes.py` unchanged and passing).
+- **Check against the exact master equation** (`tests/test_mf_sector_pole.py`, `a=1, b=0.2, mu=0.5, c=0.3`): the
+  one-loop `kappa_1`, `kappa_2` against `dd.master_equation` at system size 100 and 200: relative errors 8.2e-7, 9.6e-8
+  and 2.0e-7, 2.4e-8 (O(h^2): a factor 4 per doubling); the tree errors halve (1.9e-3 -> 9.4e-4, 5.0e-4 -> 2.5e-4).
+- Models that built before are unchanged.
+
+### Switch-on transients (`t_min`) now work with delay kernels
+
+`compute_cumulants(..., t_min=, times=)` refused models with delay kernels ("computed for the stationary state only").
+It now runs them: the fluctuations and the history of every delayed field are zero before `t_min`, and the tree and the
+loops both use the Pade approximant of the delay on the state-space route (the exact delayed tree is the *stationary*
+covariance, a boundary-value problem, so it has no transient counterpart here). The order search runs as for a
+stationary run on `result['C_times']`.
+
+- **Accuracy.** The Pade transient converges more slowly than the stationary result inside the first delay after
+  `t_min` (the delayed term is still zero there): relative to the Ornstein-Uhlenbeck closed form the tree is off by
+  7e-3, 2e-3 and 2e-4 at n = 4, 8 and 16 (delay 0.5, a = 1). Far from `t_min` it agrees with the stationary exact tree
+  (2e-4 at n = 16). With the default `tol = 1e-8` the search therefore ends at `n_max` with
+  `status = 'target_missed'` and a `DelayOrderWarning` carrying the estimate; give `delay={'tol': ...}` for the accuracy
+  you need or `delay={'order': n}` for a fixed order. `result['delay']['tree_note']` says the tree is the Pade one.
+- **Still refused:** `initial_covariance` with a delay kernel (`SwitchOnUnsupported`: the history of the delayed fields
+  before `t_min` is zero, and the Pade realization of a delay is not a first-order model with the identity response).
+- No stationary result changes.
+
+### Parallel: the automatic Phase J method no longer forks on Linux
+
+A Phase J τ batch used to fork a worker pool on Linux whenever it had many diagrams (CPython 3.12+ warns on every such
+fork of the multithreaded Sage process). The automatic method now takes threads (diagrams with large state blocks) or
+the Sage-free spawned workers (a batch a timing sample predicts at 3 s or more; scripts on every platform, notebooks
+on request with `DAEDALUS_SPAWN_IN_KERNEL=1`), as macOS and Windows already did. Fork is used on Linux only with
+`start_method='fork'`; macOS still never forks. The values are the same bytes as `parallel=False` for every method.
+
+- **Behaviour change (Linux).** A Linux batch of many small diagrams that forked before now runs on the main thread or
+  threads unless it is predicted to take 3 s or more (then spawned workers). Type assignment and the streamed
+  enumeration still fork on Linux: their workers need Sage (about 5 s and 350 MB each to start), so replacing them
+  would cost more than it saves.
+- **Tests.** The automatic method with fork allowed (`_fork_unsafe -> False`, i.e. the Linux decision, runs on every
+  platform) spawns real workers, never calls the fork path, and matches the serial batch byte for byte; an explicit
+  `'fork'` still forks where allowed. The spawn tests (`tests/test_parallel_fanout.py`) already run on the Linux CI.
+- No numbers move.
+
+### SDE front end: delayed fields, `connectivity`, `observable`, and the text form `to_text` / `from_text`
+
+- **Delayed fields** `x(t - d)` now also work for an indexed field in a population sum
+  (`sum(w[i,j]*v[j](t - d) for j in E)`, before: refused) and in a point-process rate (before: refused); each is
+  the hard-delay kernel `Conv(delay_d, x)` declared on the fly, as for a scalar field. `sde_text()` writes it back
+  as `x(t - d)` (before: `Conv(delay_d, x)`, which did not read back without the kernel). A delay in brackets,
+  `x(t - (d))`, is the delay `d`.
+- **`m.connectivity(name, W)`**: a weight matrix from a numpy array (nested lists, `tolist()` / `toarray()`
+  objects), `w[i,j]` onto unit `i` from unit `j`; `between=(post, pre)` for two populations. It is
+  `parameter(name, default=W.tolist(), indexed_by=[...])` (or `indexed='matrix'` for `SDE(n_populations=N)`), with
+  the shape checked against the population sizes and finite entries required.
+- **`m.observable(name, expr)`**: a function of the fields (and parameters, declared functions) taken by
+  `compute_cumulants` as an external leg (`['rate']`, `('rate', u)` for a unit of a population observable; field
+  legs may be mixed in). New `api/observables.py`: the composite-operator expansion
+  `f(x* + dx) = f* + f_a dx_a + f_ab dx_a dx_b / 2 + ...` assembled from field cumulants, exact at every `k` and loop
+  order for an observable linear in the fields; for a nonlinear one the mean to one loop
+  (`f_a <dx_a> + f_ab C_ab(0)/2`; `result['observable']['mean']` = `f*` + the shift) and the `k = 2` tree. Higher
+  orders need coincident-time cumulants of the composite operator, which the engine does not compute: refused with
+  that reason (an `ObservableError`, a `DaedalusError` and a `ValueError`), as are spectra / switch-on / file outputs with observable legs, SPDE observables, and a spike train or
+  exposed source entering nonlinearly. The built model gains an `observables` entry only when one is declared
+  (every other model is unchanged).
+- **`m.to_text()` / `SDE.from_text(text)`** (new `api/sde_text.py`): the model as the YAML `sde:` block of a
+  `daedalus run` config, read back through the config's own parser and builder (`api/config_run.py`:
+  `sde_block_from_text`, `sde_from_block`). The equations are kept as written (higher-order lhs with `velocity`,
+  delays as `x(t - d)`); derived things (velocities, coloured-noise states, delay kernels, the product kernels of
+  `Conv(a*b, x)`) are derived again.
+  `to_text()` reads its text back and compares action, equations and built dict; a model declared in an order the
+  block cannot record raises with the differing order.
+- **YAML `sde:` block**: new keys `n_populations`, `space`, `operators`, `populations`, `functions`, `kernels`
+  (a `Kernel.gaussian` jitter as `{gaussian: {sigma: s, tol: 1e-6}}`, fitted again on reading),
+  `point_processes` (`rate`, `jump_size`, `population`, ...; the deprecated `size` is read with its warning),
+  `extra_action`, `boundary`, `dyson`, `observables`; parameter keys `indexed`, `indexed_by`
+  (before: `indexed` was an unknown key); field entries with attributes (`- v: {population: E}`); an `equations`
+  entry that is an expression is a drift, and an equation takes `velocity`; noise entries take `as_field`,
+  `population`, `domain` and a Gaussian's `kernel` (an image, or `{freq_image: ...}`); `noise` is optional with
+  `point_processes`, and `into` with `as_field`. Existing configs read as before.
+- Tests (`tests/test_sde_model_ergonomics.py`): delayed indexed fields and rates equal the explicit `Conv` forms, also in a
+  switch-on (`t_min`) run; a Gaussian jitter kernel round-trips; the text uses the current spellings
+  (`jump_size`, `loc`) and the round trip raises no `DeprecationWarning` (warnings as errors); the
+  connectivity equals the parameter call, with its refusals; the one-loop mean of `exp(x/2) + x^2` vs the exact
+  stationary density of a 1-d SDE (error ratio 3.9 when `D` halves, O(D^2); saddle only: ratio 2); the k = 2 tree
+  `f_a C_ax`; a linear observable at one loop equals the sum of the field cumulants per loop order; a population
+  observable (`phi(v)` of the linear Hawkes model) is `n*` at the saddle; every catalogue model and nine adversarial
+  models round-trip through the text (digest identical); `to_text()` + a question section is a config whose run
+  equals the Python model bit for bit. README snippet registered.
+
+### Audit cleanups: builder messages without version jargon, stale docstrings, one dead table
+
+- **Builder refusals.** `boundary()`, `initial()` and `dyson()` named an internal "v1 / v1.5 / v2" roadmap and pointed at
+  design notes that are not distributed. They now say what is supported (`'infinite'` and `'periodic'`; `'stationary'`;
+  `'off'` and `'fixed'`) and what is not.
+- **Docstrings.** `phase_j_pipeline` no longer says loop diagrams are skipped (every diagram goes through
+  `integrate_diagram`); the `initial()` and `dyson(tol=)` docs lose the version labels.
+- **Dead code.** `api.noise._RESERVED` (never read) is removed.
+- **Test.** `slice_me` at the nominal lag grid equals `dd.run`'s slice to 1e-13 (the old 3e-7 mismatch came from nudged
+  pinned legs and went away with the exact tie).
+- No numbers move.
+
+### Gaussian-jittered exogenous inputs (`Kernel.gaussian`)
+
+- **`Kernel.gaussian(sigma, tol=1e-6)`** (`api/delay.py`, `api/_gaussian_fit.py`): the Gaussian density
+  `exp(-t^2/(2 sigma^2))/sqrt(2 pi sigma^2)` as a kernel of an EXOGENOUS input, e.g. Poisson mother events whose
+  shots are jittered, `Conv(kX*g, n)`. The density is acausal and its image is not rational; on a stationary input
+  no field feeds back into, a time shift of the whole input changes no stationary statistic, so the density is
+  shifted by `T` (`Phi(-T/sigma) <= tol/10`), fitted by a rational kernel with L1 error at most `tol`, and the shift is
+  dropped (never realized). The fit is universal in units of sigma: a Laguerre expansion of the shifted density,
+  balanced truncation for the poles, least-squares numerators with unit area; the kernel string is one fraction with
+  exact (dyadic) coefficients, so the mean is exact. Orders: 6 / 12 / 16 / 22 / 27 states at `tol` 1e-2 / 1e-4 / 1e-6
+  / 1e-8 / 1e-9 (`tol` in `[1e-9, 1e-2]`), about 0.8 s per `tol`, cached.
+- **Error report.** `result['input_jitter'][<input>]['fit']` and the ledger entry `jitter:<input>` (kind
+  `approximation`): `l1`, the sampled image error `sup`, the spectral error `sup |(|R|^2 - exp(-sigma^2 omega^2))|`
+  and `bound_by_order` (order 1: 0; order 2: the spectral error, relative to the variance driven by the unjittered
+  input; order `k >= 3`: `(1 + l1)^k - 1`). `SDE.check()` prints a jitter kernel as a one-line summary.
+- **Refusals (by name).** At the build: a jitter on a field that is not a point process / exposed source, a source
+  whose rate (or size, or noise parameters) depends on a field (feedback), a use of the input without the jitter or
+  with a different one (the shift must be common to every use), an indexed jitter kernel or sigma, two jitters in
+  one product. In `compute_cumulants`: the jittered input (or its response field) as an external leg, and switch-on
+  runs (`t_min` / `times` / `initial_covariance`). `TemporalModelBuilder.define_kernel(kernel=Kernel.gaussian(...))`
+  is refused (the builder cannot check exogeneity). A Gaussian written as `time_expr` is still refused
+  (`G3_NONRATIONAL_KERNEL`), whose remedy now points to `Kernel.gaussian`.
+- **Realization speed (`api/_realization.py`).** The exact Kalman reduction takes its Krylov ranks modulo a prime and
+  certifies them exactly (the pivot columns span an A-invariant subspace containing B iff two exact solves are
+  consistent; the echelon basis of that subspace is unique), falling back to the exact ranks otherwise. Results are
+  bit-identical; a two-population rate network with alpha synapses and a jittered input: tree 94 s -> 11 s (the
+  global observability reduction 80 s -> 0.23 s).
+- Tests: `tests/test_gaussian_jitter.py` (the fit's L1 error by an independent quadrature; k = 2 tree against the
+  frequency integral with the true `exp(-sigma^2 omega^2)` within the reported bound, at sigma = 0.5, 0.3 and the
+  narrow 0.01; k = 3 tree against a time-domain quadrature with exponentially modified Gaussians, within the bound,
+  and a loose fit whose error shows; the exact mean; a logistic rate model, tree + one loop, against a simulation
+  with the true Gaussian bumps; every refusal), and a README example in `tests/test_readme_snippets.py`.
+- Review fixes: the exogeneity check now also refuses an exposed input that drives a field directly (`into=`) next
+  to its jittered use, sees a jitter kernel however the `Conv` writes it (`Conv((g), u)`, an uncomposed
+  `Conv(kX*g, u)` in a noise coefficient), and refuses a sigma holding a field; the modular Kalman reduction falls
+  back to the exact ranks when a denominator is divisible by its prime (Sage raises `TypeError` there).
+- Merged with the nonlinear-Conv embedding (#113): a Gaussian jitter is never embedded; a jitter on a nonlinear argument of a field is refused by the exogeneity check.
+
+## 0.3.3 (2026-10-26)
+
+**Important fix (silent wrong numbers in 0.3.2 and earlier):** loop corrections through a kernel acting on a NONLINEAR function of fields, `Conv(K, f(x))` (e.g. synaptic kernels on a rate nonlinearity, `Conv(k, v^2)`), were wrong by 10-25 % with status `ok`. The saddle and tree level were correct. Such terms are now realized as an exact linear filter (the Markov embedding), and a raw action with a nonlinear `Conv` argument is refused instead of mis-evaluated. No tracked model, example notebook or paper script used such a term; re-run any of your own models that do.
+
+New: the paper-style parser `m.sde('dx = ... dt + ... dW')` with per-term interpretations; declarations that return Sage symbols and `into=` / `as_field=`; second-order equations and pure integrators; coloured and vector Gaussian noise; `dd.JumpProcess` (reactions and transitions); opt-in resummation (`dd.hartree`, `Config(resum='screened')`); the delay Pade-order cache; bare external field names (`['x', 'x']`) and reserved increment names. Fixed: derivative-vertex species keyed by field content; audit cleanups. Entries are newest first, with the fix on top.
+
+### Fix: kernels of nonlinear functions of the fields (`Conv(K, v^2)`, `Conv(K, phi(v))`) were wrong at loop order
+
+- **The bug (silent, status 'ok').** `Conv(K, X)` with `X` nonlinear in the fields expands at the saddle into
+  `K * (dv^2, ...)`: every leg of the product sits at the same earlier time `s`, bridged to `t` by `K(t - s)` once.
+  The kernel route treated `K*dv^2` as a conductance vertex `dv (K * dv)` and delayed ONE copy of the leg. Saddles,
+  k = 2 trees and everything linear in `X` were exact; loop orders (and k >= 3 trees) were wrong for every kernel
+  type, not only repeated rates.
+- **The fix.** The SDE front end embeds such a `Conv` as auxiliary linear fields (`SDE._embed_nonlinear_convs`):
+  one stage `(b*Dt + a)*u = prev` per linear factor `a + b*(I*omega)` of the kernel image's denominator (repeated
+  and near-repeated rates included), a companion block per irreducible factor of higher degree, the numerator read
+  off the stages; fed by `X`, its output replaces the `Conv`. Fields `<kernel>_emb<n>_<stage>`, listed in `notes`.
+  Equal to the hand-written Markov embedding to round-off (1e-15 .. 1e-14), k = 1 and 2, one and two loops. Works
+  in equations and point-process rates, for unindexed kernels, kernels of the unit and kernels of the summed
+  population (`sum(w[i,j]*Conv(g[j], phi(v[j])) for j in E)`). Refused by name: a delayed kernel, a kernel given
+  only by `time_expr`, a non-rational image, and a kernel indexed by both the unit and the summed population.
+  Affine arguments keep the kernel route (unchanged).
+- **Hand-written actions** (`TemporalModelBuilder`) with such a term are refused by name in `FieldTheory.expand`
+  (`engine.core.convolution.NonlinearConvError`, pointing to the SDE front end or a hand embedding) instead of
+  giving wrong numbers; a `c delta` kernel (a weight) still passes.
+- **Numbers that move** (old = main, new = this fix = the hand embedding; `test_conv_nonlinear_embedding.py`
+  models):
+
+  | model | quantity | old | new |
+  |---|---|---|---|
+  | 2-pop rate model, synapses on v^2, single pole | k=1, 1 loop, dvE | -0.657561 | -0.730332 |
+  | same, separated poles (s, 1.7 s) | k=1, 1 loop, dvE | -3.267518 | -4.334712 |
+  | same, repeated pole (alpha) | k=1, 1 loop, dvE | -1.257674 | -1.541525 |
+  | same, numerator (1 + i w q) / two poles | k=1, 1 loop, dvE | -2.706166 | -3.609435 |
+  | same, single pole | k=2, 1 loop, (dvE, dvI), tau=0 | 0.478816 | 0.706759 |
+  | 1-field, Conv(K, v^2), single pole | k=1, loops 1 / 2 | 0.0219156 / 8.879e-4 | 0.0277304 / 1.0564e-3 |
+  | same, repeated pole | k=1, loops 1 / 2 | 0.0161531 / 5.296e-4 | 0.0257904 / 7.520e-4 |
+  | same, numerator | k=1, loops 1 / 2 | 0.0170489 / 5.661e-4 | 0.0260920 / 7.889e-4 |
+
+  Blast radius: no tracked model (`models/`), SDE catalogue model or example notebook convolves a nonlinear
+  function of a field (all their `Conv` arguments are single fields); the full default test suite run with the
+  offending term logged hit only `tests/test_frontend_small_bugs.py` (a tree-level comparison, numbers correct,
+  now refused for the nonlinear argument and run with an affine one) and the reducer's unit test (no kernel image,
+  unchanged).
+- Tests: `tests/test_conv_nonlinear_embedding.py` (two-population model with four kernel types against the hand
+  embedding at k = 1 and 2; a one-field model at two loops; a rate with a kernel of the summed population; the
+  refusals); `tests/test_frontend_small_bugs.py` (the builder refusal).
+
+### SDE front end: coloured Gaussian noise (`kernel=`) and correlated vector noise (`GaussianVector`)
+
+- **`Gaussian(var, kernel=h)`**: white noise of intensity `var` filtered by a causal kernel `h`, an `api.delay.Kernel`
+  with a rational image (`Kernel.exponential('tau')`, `Kernel.alpha('tau')`, `Kernel.gamma(n, 'mean')`,
+  `Kernel.image('(1 + I*omega*a)/(1 + I*omega*tau)^2')`, products). The SDE builder embeds the filter exactly: with
+  `H(I omega) = N/D`, the state field `z` (the source's name, or `as_field=`; returned as a symbol) obeys
+  `D(Dt) z = xi` (a higher-order `D` gets velocities, as for higher-order equations), `eta = N(Dt) z`, and `c*eta`
+  enters the rhs of each field in `into=` (`c` may depend on the fields). Normalisation: `<eta eta>(s) = var (h * h~)(s)`,
+  so `Kernel.exponential(tau)` gives the Ornstein-Uhlenbeck noise `var/(2 tau) exp(-|s|/tau)` (white noise of
+  intensity `var` as `tau -> 0`). A proper image adds its direct part as white noise into the fields; a mean is
+  filtered (`H(0) mean`). Refused: delayed kernels, non-rational or improper images, a constant image, and a
+  field-dependent `var`.
+- **`GaussianVector(cov=[[...]], mean=None)`**: correlated white noise of `n` components, coupled with
+  `into={field: [c_1, ..., c_n]}`; action term `-(1/2) theta^T cov theta`, Stratonovich drift
+  `1/2 sum_kl cov_kl sum_j b_jl d_j b_ik`. `cov` must be symmetric, positive semidefinite (checked when numeric) and
+  free of the fields. Also accepted in the YAML `sde:` noise block (`type: GaussianVector`).
+- The simulator runs both (coloured noise through its state fields; vector noise through `cov = L L^T` at the run's
+  parameters); `latex()` shows `c eta dt` terms, vector increments `dW_{xi,k}` and the covariance matrix.
+  `sde_text()` refuses both (no paper-style term).
+- White Gaussian sources are unchanged (golden snapshot).
+- Tests (`tests/test_sde_colored_noise.py`): OU-driven, alpha-kernel and proper-kernel (direct part) models vs exact
+  Lyapunov covariances and C(tau) to 1e-11; the OU noise's own covariance; the filtered mean; a state-dependent
+  coloured coupling vs the hand-written two-field model at one loop; cross-correlated vector noise vs Lyapunov (all
+  four pairs) and the simulator; the vector Stratonovich correction; refusals; YAML.
+
+### Audit cleanups: state released after a discard run, editor saddle names, README
+
+- **Resident state (MEM-08).** A run made with `discard=True` evaluated its diagrams and released them, but the cached
+  realizations kept the resolvent data (`lam` tensors of every active-edge pattern) alive for the life of the
+  process. It is now released at the end of such a run (rebuilt on first use, bit-identically: a test compares a kept run
+  and a discard run). `SymbolicCumulant._ctx` held the pipeline result of its reference run (every diagram's callables)
+  as long as the symbolic result lived; it now keeps the propagator and substitutions only.
+- **Model editor (GEN-04).** Converting a legacy `set_mf_equation(saddle, rhs)` entry took the field name by cutting a
+  `star` suffix off the saddle; it now uses the saddle parameter's declared `natural_name` and falls back on the
+  `<field>star` spelling only for an undeclared saddle.
+- **README.** The "Changes between versions" paragraph said `DAEDALUS_PHASE_J_DD_KERNELS=0` and
+  `DAEDALUS_PHASE_J_LEGACY=1` restore the pre-0.2.0 behaviour; both are retired (set, they warn once and are ignored).
+- **Test.** `test_leaf_swap_reproduces_the_v2_total_bit_for_bit` no longer skips when v1 and v2 agree: the swap claim
+  holds either way.
+- No numbers move.
+
+### Reserved paper-syntax names; bare external-field names; plain field names documented
+
+- **Reserved names.** The increments of the paper-style syntax cannot name an operator: `dt`, `dW`, `dN`, `dW_<name>`,
+  `dN_<name>`, `d<X>_<name>` (and, as before, `d<field>` for every field, in either declaration order).
+  `operator('dt', ...)` raises `SDEError` with the hint to use `Dt` (the default). `∂t` / `∂_t` in an equation (or a
+  paper-style operator line) is the time derivative, and `operator('∂t', TimeDerivative())` declares the default
+  `Dt`. Docs and examples that named the time derivative `dt` now use the default `Dt` (or `D_t` where a rename is
+  shown); the tests that renamed it to `dt` use `D_t`.
+- **Bare external-field names.** `external_fields=['x', 'x']` (or `['dx', 'dx']`) is `[('x', 1), ('x', 1)]` for a
+  field with one unit, in `compute_cumulants`, `dd.Config` / `dd.run`, `covariance_matrix(fields=...)`, the analyzer
+  and the YAML `question.external_fields` (`[x, x]`). Results are byte-identical to the pair form. A bare name for a
+  field in a population of several units raises `ValueError` (`ConfigError` with the line in YAML) asking for the
+  unit; before, `covariance_matrix` silently took unit 1.
+- **Documented form.** The plain field name (`'x'`) is the documented form everywhere (README, docstrings, error
+  remedies), with the fluctuation name (`'dx'`) an accepted alias. The docs now say that at `k = 1` the result is the
+  loop shift `<x> - x*` (tree level 0), that the mean is `mf_values['xstar']` plus the shifts, and that
+  `dd.Config(output='moment')` gives the loop-corrected mean (`res['moment']`); and that the values in
+  `into={x: c}` are coupling coefficients, not populations.
+- Messages: the analyzer's `G0_EXTERNAL_FIELD` remedies name the plain-name and bare-name forms.
+- Tests: `tests/test_reserved_names_bare_fields.py`.
+
+### SDE front end: second- and higher-order equations, pure integrators, operator-form paper lines
+
+- **Higher-order equations.** An lhs that is a polynomial of order `N > 1` in the time derivative acting on the field
+  (`equation('x', '(m*Dt^2 + gamma*Dt + k)*x', rhs)`, or `m*D_t^2*x + ...` with a declared `D_t`) is embedded as a
+  first-order system: the velocities `xdot` (`xddot`, ...; or `velocity='v'` / a list) are declared as fields,
+  `Dt*x = xdot`, and the top equation is `m*Dt*xdot + gamma*xdot = rhs - k*x`. Noise coupled into `x` (declared
+  before or after the equation) forces the top equation. The model is the one the hand-written first-order system
+  builds (identical action, equations and dict, tested). Before, the engine refused any `Dt^2` term. An lhs with
+  other fields or field-dependent coefficients is refused with a message.
+- **Pure integrators.** `drift('x', 'v')` (an rhs without `x`) is accepted: its mean-field equation `0 = v` constrains
+  the other fields and `x*` comes from the system solved together (a damped forced `v` gives `x* = F/k` exactly). An
+  rhs without any field (a random walk) is still refused, now saying so.
+- **Operator form of paper-style lines.** `m.sde('(tau*Dt + 1)*v = E + sum(w[i,j]*v[j] for j in pop) + s dW/dt')`: a
+  linear operator on the left (on one field), the right side per unit time, noise terms `c dW/dt` (`c dN(rate)/dt`,
+  `c dX_name/dt`, marks as usual). This also covers drifts with population sums, which the `dx = (f) dt` form cannot
+  split. `sde_text()` now writes any lhs other than `a*Dt*x` (higher order included) in this form; it refuses
+  velocities named with `velocity=` (the text names them `xdot`, ...).
+- Tests (`tests/test_sde_second_order.py`): a Langevin oscillator and an RLC circuit (`<q^2> = C kT`, `<i^2> = kT/L`)
+  against the exact Lyapunov covariance and C(tau) to 1e-11; a third-order equation; embedding vs the hand-written
+  system (tree and one loop on a Duffing-type oscillator); the pure-integrator saddle; operator-form lines; round
+  trips; the simulator on the embedded system; refusals. Existing models are unchanged (golden snapshot).
+
+### Spatial operator IR: derivative vertices of different fields at one leg count stay separate
+
+The form-factor table of the operator IR (`ns._operator_ir_vertex_terms`) matched a diagram node to its entries by the
+node's physical-leg count alone. In a model with several fields, vertices on different fields with the same leg count
+(`-c1*Lap(a^2)` and `-c2*Dx(b, 0)^2`, both `phit*phi^2`) were therefore treated as one group: on the single-term
+path each entry took the weight `c_t / (c1 + c2)` and every node of either field summed both form factors, and on
+the multi-term path the model was refused ("two vertex groups with the same physical-leg count but different fields").
+The one-loop correlator of one field then depended on the other field's vertex, or was refused as UV-divergent.
+
+- **Fix.** Each table entry carries `fields`, the sorted propagator-matrix columns of its physical legs, and a node
+  only takes the entries of its own field content (`diagram_form_factor`). The single-term table groups by field
+  content, and the multi-term table no longer refuses a second field's vertex.
+- **Unchanged.** A model with one field, or with distinct leg counts per field, gives the same table (plus the new
+  `fields` key), the same lowered action and bit-identical numbers: checked by `array_equal` on the table, the action
+  and the k = 2 tree and one-loop values of every tracked spatial model. Two fields with the SAME vertex type (both
+  `Lap(.^2)`) already came out right, because the weights summed to 1 over equal form factors.
+- **Cache.** The operator-IR expand-cache signature now includes `fields`: an operator-IR model's expand cache is
+  rebuilt once.
+- **Moved numbers.** Decoupled `a`, `b` (`ma = 1, mb = 1.6, DD = T = 1`, `c1 = 0.3, c2 = 0.2`), k = 2 one loop at
+  `x = 0, 0.5, 1`, tau = 0: with `-c1*Dx(a, 0)^2` and `-c2*Lap(b^2)` before: both fields refused as UV-divergent;
+  after: `a` = 0.0037887, 0.00353117, 0.00293334 and `b` = 0.0082327, 0.00015896, -0.0009592, equal to the one-field
+  models. A coupled (non-diagonal) multi-field model with a derivative vertex is still refused at loops and k >= 3.
+- **Checks** (`tests/test_operator_ir_vertex_fields.py`): the table of two fields at one leg count; a multi-term group
+  next to another field's vertex; decoupled-field loops and k = 3 trees against the one-field models.
+
+### SDE front end: declarations return Sage symbols; `into=` / `as_field=`
+
+- **Symbols.** `field`, `parameter`, `operator`, `define_function`, `define_kernel`, `population`, `point_process` (and
+  `noise(..., as_field=)`) return the declared name's Sage symbol (`api.sde_symbols.Symbol`, a Sage `Expression`), so
+  expressions can be written as Sage objects: `x = m.field('x')`, `mu = m.parameter('mu', default=1.0)`,
+  `m.drift(x, -mu*x - eps*x**3).noise('xi', Gaussian(var=2*D), into={x: 1})`. A call of an operator, function or field
+  symbol is that call (`dt(x)`, `phi(v)`, `x(t - d)`; never Sage's substitution), `x[i]` / `w[i, j]` the indexed
+  name, and `api.sde_symbols.Conv` writes `Conv(K, x)`. Every method that takes an expression or a field name accepts
+  a string or a symbol / Sage expression; a Sage expression is read as its printed text (Sage's order of terms), so a
+  symbol model equals the string model with that text byte for byte. Strings work unchanged.
+- **Chaining is unchanged.** A returned symbol forwards every builder method (`SDE(...).field('x').drift(...)` builds
+  as before); the two names Sage expressions also have behave as the builder's (`operator(name, op)`, `show()`;
+  `operator()` with no arguments is still Sage's).
+- **Renamed keywords** (old names keep working, with a `DeprecationWarning`): `noise(couples=)` -> `into=`,
+  `noise(expose=)` -> `as_field=`; giving both spellings is refused. The YAML `sde:` noise entries take `into:`
+  (`couples:` still accepted) and a per-source `interpretation:`. Messages and docs use the new names. The config
+  error for a noise without couplings now says `'into' must be a mapping` (was `'couples' ...`), and the SDE error for a
+  source with neither names `into=` / `as_field=`.
+- `dd.Config` describes `k` as the cumulant order (was "correlator order"; the audit's terminology finding).
+- Other names from the audit's naming list were reviewed and kept: `Poisson(size=)` / `point_process(size=)` (the jump
+  size, consistently in both), `parameter(indexed=)` (shorthand next to `indexed_by=`), the location parameter `mu`
+  of the jump laws (the standard name of each law), and `SDE.equation` vs `TemporalModelBuilder.equation` (different
+  builders; renaming would break every model file).
+- Identity: every catalogue model is byte-identical under the new keywords and under the old ones (golden snapshot).
+- Tests: `tests/test_sde_symbols.py`.
+
+### Opt-in resummation at strong coupling: Hartree and the screened loop series
+
+Two new resummations, both opt-in through `dd.Config(resum=...)`. Without `resum=` every code path and every number
+is unchanged.
+
+- `dd.hartree(model, parameters)` and `Config(resum='hartree')` (`api/hartree.py`) compute the self-consistent
+  Gaussian of a temporal model. It solves $\langle f\rangle = 0$, $A\Sigma + \Sigma A^{\mathsf T} + \langle Q\rangle = 0$,
+  $A = \langle\partial f\rangle$, read off the expanded action. This sums every cactus diagram and is the Gaussian moment
+  closure (for a jump model, that of the master equation).
+  - Outputs: mean, covariance, dressed drift, decay rates and $C(\tau) = \Sigma e^{A^{\mathsf T}\tau}$. `.spectra()`
+    returns the `dd.spectra` keys and conventions. `Config(covariance=True)` gives the `covariance_matrix` layout.
+  - It starts from every mean-field root. Several stable solutions give the advisory `HARTREE_MULTIPLE_SOLUTIONS` and a
+    `HartreeBistabilityWarning`: one Gaussian describes one basin, and hopping is missing.
+  - The advisory `HARTREE_LEFT_SADDLE` is given when the closure started at the selected saddle settles nearer another
+    mean-field root.
+  - It refuses kernels, delays, spatial models, derivative vertices and singular `Dt` pencils.
+  - A non-polynomial drift is Taylor-truncated, with an advisory.
+  - Compared with the research prototype, the noise of an action with a `Dt` pencil `M Dt x` is now transformed to
+    $M^{-1} Q M^{-\mathsf T}$. For `(tau*Dt + 1)*x` the variance moves from `D tau` to the exact `D / tau`.
+- `Config(resum='screened')` (`api/resum.py`, k = 2) re-expands the existing loop orders around a trial propagator
+  (optimized perturbation theory).
+  - The trial lies on the line `A(kappa) = J0 + kappa (A_H - J0)` from the tree through Hartree. It is injected as a
+    bilinear counterterm on a copy of the model (`'<name> [screened]'`, its own caches).
+  - `kappa` is fixed by minimal sensitivity, from equal-time runs on Chebyshev nodes in `log kappa`. An even order takes
+    the odd order's mass.
+  - The orders are built from a central stencil about `kappa` (7 points through N = 3).
+  - Outputs: `C_tau` (order N = max_ell), `C_tau_by_order`, `C_tau_spread` (`C_N - C_{N-1}`, the error estimate), the
+    plain series in `C_tau_loops_by_ell`, and `resummation` (kappa, its source, the PMS curve, the trial matrices,
+    the Hartree closure). `spectra=` and `covariance=` are combined order by order.
+  - OU quartic at three loops: equal-time error 8.6e-4 at g = 1 and 4.5e-3 at g = 1000 (plain series: -589 and
+    -1.4e13). The lag correlator is within 1 % at g = 1.
+- `save_npz` of a resummed result also writes `resum_method`, `resum_kappa`, `C_screened_order_N` and `C_loops_total`
+  (`C_total` is the resummed value). The files of plain results are unchanged.
+- The G5 loop-parameter advisory (`G5_LOOP_PARAMETER`) now suggests `Config(resum='screened')` among its remedies (text
+  only).
+- New docs: `docs/resummation.md` and `docs/resummation_validation.py` (the validation tables).
+
+### Delay kernels: the automatic Pade order is searched once per entry and reused as a start for the others
+
+A delayed model's automatic Pade order search runs the pipeline at `n_start`, `2 n_start`, ... until two orders agree.
+Every call used to repeat it for every entry of a covariance matrix, every lag grid and every repeated call (5-9 s per
+entry against 0.2 s for white noise). The outcome is now cached in the process, keyed by the model text and index sets,
+the full parameter point (delays and saddle included), the question's accuracy and Taylor order, the delay options and
+the balanced-truncation tolerance in effect, and then by ENTRY (external fields, lag grid, evaluation points).
+
+- **The same entry again** replays its search: one run at the order it settled on, with the truncation tolerance the
+  search used there. The result, `est_rel_error` and `target_met` are those of the search, bit for bit.
+- **Another entry** starts its own search at the smallest cached order and the order before it (two runs instead of the
+  whole ladder when the cached order is above `n_start`), measures ITS OWN estimate from them, and goes on upward when its
+  target is missed; it never reports another entry's estimate. The order it settles on is cached for it.
+  `result['delay']['order_source']` is `'search'`, `'replay'` or `'verified'`.
+- **A wall-capped search is pinned** per entry: `wall_max` stops a search where the machine's speed put it, and the
+  replay does not re-decide.
+- **Opt out:** `delay={'order_cache': False}`; `api.delay.clear_order_cache()` empties the cache. Not cached: fixed
+  orders, hand-written dict models (no text signature), runs that left diagrams skipped; a replay that fails or skips falls
+  back to a full search.
+- **No numbers move** for a call that searches (the first call of an entry at a key). A `'verified'` entry starts its
+  ladder at the cached order, so its lower order runs at the base truncation tolerance rather than the adaptive one of a
+  full ladder: the same estimate to the accuracy of the target (test: 1e-6 relative on the cumulant).
+
+### Paper-style SDE equations and per-source interpretations
+
+- **`m.sde(text, noises=None)`** reads equations written as in a paper, one per line (or `;`), into the existing
+  declarations (`api/sde_paper.py`): `dx = (-mu*x - eps*x^3) dt + sqrt(2*D) dW`, `tau*dv = (E - v) dt + s ∘ dW_a +
+  J dN(r*exp(v))`. Each term ends in `dt` (drift), `dW` (standard Wiener, `Gaussian(var=1)`), `dN(rate)`
+  (`Poisson(rate)`) or `d<X>_<name>` for a source passed in `noises=`; the factor in front is the coupling (`into=`).
+  A subscript names a process, and one name in several equations is one source; an unnamed `dW` / `dN` is a source
+  of its own equation (`W_x`, `N_x`). Fields not yet declared are declared. Malformed lines raise `SDEError` with a
+  caret (no differential, a mark on the drift, `dN` without a rate, an unknown `d<X>_<name>`, the same process twice
+  in one equation, a second `=`, ...).
+- **Per-term interpretation.** A circle before the differential (`∘ dW`, ASCII `o dW`; `◇` / `⋄` read the same) makes
+  a Gaussian term Stratonovich and a jump term Marcus; a plain term is Ito. One source takes one interpretation (a
+  named process marked in one equation and not in another is refused). The model-wide `interpretation(...)` is
+  refused together with paper-style terms, which carry their own.
+- **`noise(..., interpretation='ito'|'stratonovich'|'marcus')`**: the same per source on the explicit API; it
+  overrides the model-wide mode for that source. Mixed models build as the explicit model with the same per-source
+  interpretations: only the Stratonovich sources get the drift correction, only the Marcus jump sources the Marcus
+  noise term, and the model dict is stamped `interpretation: marcus` when any source takes the Marcus rule. When the
+  per-source choices amount to a model-wide mode (all Gaussian terms marked: Stratonovich; all terms marked with a
+  jump: Marcus), the model, `check()` and `latex()` are byte-identical to that mode's model. `check()` reports
+  `interpretation: 'mixed'` plus `interpretations` per source otherwise; `latex()` marks each term by its own rule.
+  Refused as before: Stratonovich on a jump source, Stratonovich/Marcus on exposed sources and SPDEs, Marcus on a
+  coupling that reads other units (joint jumps). The simulator applies the rules per source.
+- **`m.sde_text()`** writes the equations back in this form (its `noises` attribute holds the sources it names);
+  `.sde(text, noises=text.noises)` on a model with the same parameters rebuilds the same model.
+- Existing models are unchanged: the byte-identical snapshot of the SDE catalogue passes. Latex: a source named
+  `W_x` for its own letter prints `W_{x}` (was `W_{W_{x}}`; no catalogue model has such a name).
+- Tests: `tests/test_sde_paper.py` (paper lines vs explicit models by digest, Stratonovich/Marcus/mixed
+  interpretations vs hand-corrected Ito actions, refusals with carets, `sde_text` round trips including catalogue
+  models), and a README example in `tests/test_readme_snippets.py`.
+
+### Reaction / transition builder for jump processes (`dd.JumpProcess`)
+
+- New `api/jump_process.py`, exported as `dd.JumpProcess`: declare species, parameters, a system size `Omega`, and mass-action
+  `reaction('A + B -> C', rate='k')` (combinatorics `'stochastic'` falling factorials by default, `'macroscopic'`,
+  `'rate_law'`; reversible `<->`) or `transition(rate, jump)` channels. `sde()` / `build()` give the SDE-front-end model with
+  zero drift and one state-dependent `Poisson(rate, size=1/Omega)` source per transition (action text identical to the
+  hand-written model); `dd.run(jp, cfg)` accepts the builder directly. `to_master_equation()` and `compare()` hand the same
+  transitions to the exact oracle (`dd.master_equation`), `convergence(omegas)` repeats the comparison over system sizes.
+  Negative rates (probed on the lattice at the defaults) and ill-formed jumps / reactions are refused (`JumpProcessError`).
+- `MasterEquation.compare_with_daedalus` no longer passes `h` to a model that does not declare it (a model written in the
+  system size). No numbers change.
+- Tests: `tests/test_jump_process.py` (immigration-death exact Poisson, dimerisation one-loop convergence with the tree error
+  ~ 1/Omega and the one-loop error ~ 1/Omega^2, a correlated two-species linear network against Lyapunov, identical action
+  text, refusals). Docs: `docs/jump_process.md`.
+
+## 0.3.2 (2026-10-26)
+
+**Breaking:** Daedalus now runs on and is pinned to SageMath 10.9 (Python 3.14, numpy 2.4, sympy 1.14); `SDE.define_function` refuses the names `gamma` and `factorial`. **Numbers moved** only for spatial models that combine a derivative vertex (e.g. `Lap(u^2)`) with a local vertex of the same fields, which were wrong before (see the operator-IR entry).
+
+New: declared operators and SPDEs from the SDE front end (`SDE(..., space=d)`, `dt`, `lap`), exact spectra and integrated correlators, `dd.covariance_matrix` with parameter derivatives, the exact master-equation oracle `dd.master_equation`, and `SDE.check()` / `SDE.latex()`. Fixed: cold and warm caches now agree bit for bit; `erf`/`arctan`/`heaviside` drifts; Sage numbers in options (example notebooks run again). Entries are newest first.
+
+### RD_2D example notebook is tree-level
+
+The d=2 reaction–diffusion example asked for one loop and for the equal-point value at the origin; both are refused since the UV-divergence checks (the tadpole is log-divergent at d=2 and needs a mass counterterm). The notebook now computes the tree on a grid that starts at r=0.25, and shows the refusal (`SpatialUVDivergenceError`) as a documented scope limit. This was the failure of the weekly notebooks workflow on Oct 19.
+
+### Spatial operator IR: a derivative vertex and a local vertex of the same fields stay separate
+
+In a spatial model written in the operator IR (`.operator_ir()` with `Lap(...)` / `Dx(...)` in the action, or an
+`SDE(..., space=d)` with `lap(u^2)`), a derivative vertex and a plain local vertex with the same fields, such as
+`c1*Lap(phi^2)` and `c2*phi^2` (both `phit*phi^2`), were merged into one vertex with coefficient `c1 + c2`. The
+merged vertex carried the derivative vertex's momentum form factor. So `c1 = -c2` removed the vertex (the loop run
+failed with "no live loop diagrams" and the k = 3 tree was 0), and any other pair put the Laplacian on the local
+coupling too, without a warning. The same happened to the local `3*lam*phi*·phit·phi^2` piece of a `lam*phi^3` term at
+a non-zero saddle, next to a `Lap(phi^2)`, `Dx(phi^2)` or `Dx(phi)^2` vertex.
+
+- **Fix.** Each term is its own species in the vertex table (`ns._operator_ir_vertex_terms`); a local species has
+  form factor 1. When a vertex holds several species, the unfolded action carries the norm of their couplings,
+  `sqrt(sum c_t^2)`, and each species carries the weight `c_t / sqrt(sum c_t^2)`. Couplings that sum to zero then
+  no longer cancel the vertex. Terms of one species that stay apart after expansion (`c2a*phi^2 + c2b*phi^2`, or
+  `c2*phi^2` and the `3*lam*phi*` piece of `lam*phi^3`) are added up. This also covers two derivative vertices of
+  the same fields (Model B and KPZ, or a `Lap(phi^2)` and a `Dx(phi^2)` that cancel).
+- **Unchanged.** A model with one species per vertex gives the same lowered action, the same table and the same
+  numbers as before: the conserved, KPZ and Burgers models, and any model with only a local or only a derivative
+  `phit*phi^2` vertex. A table weight that does not evaluate (free symbols left) is now an error, not a silent 0.
+- **Refused** (they used to give wrong numbers silently): a derivative term times further plain fields
+  (`phit*phi*Lap(phi)`), a derivative term with more than one response leg or an operator on a response field, and a
+  composite derivative raised to a power (`phit*Lap(phi^2)^2`).
+- **Moved numbers.** Hand-written mixed models (`mu = D = T = 1`; the k = 2 one-loop term at `x = 0, 1, 2`,
+  tau = 0; the k = 3 tree at the slot pairs `(x, tau)` = `(0.5, 0.3), (-0.4, 0)`; `(1.2, 0.3), (0.2, 0)`;
+  `(0, 0.6), (0.9, 0.2)`):
+
+  | model | before | after |
+  |---|---|---|
+  | `c1 = 0.3, c2 = -0.3`, k = 2 loop | error: no live loop diagrams | 0.10310, 0.03058, 0.01065 |
+  | `c1 = 0.3, c2 = 0.2`, k = 2 loop | 0.08233, -0.00816, -0.00722 | 0.01678, 0.00204, 0.00408 |
+  | `c1 = 0, c2 = 0.2`, k = 2 loop | 0.01317, -0.00131, -0.00116 | 0.01444, 0.01093, 0.00621 |
+  | `c1 = 0.3, c2 = 0.2`, k = 3 tree | -0.02826, -0.01694, -0.01459 | 0.00385, 0.00707, 0.00655 |
+
+  The tracked combined Allen-Cahn + Model B + KPZ model now has three species in its `phit*phi^2` vertex (the
+  third is the `phi^3` piece, 0 at its `phi* = 0` saddle). Its k = 3 tree moves in the last two digits (relative
+  1e-15); its k = 2 loop is refused as UV-divergent before and after. A KPZ vertex with `lam*phi^3` at a non-zero
+  saddle now refuses its k = 2 loop as UV-divergent (the `<(Dx phi)^2>` tadpole feeds the mass through
+  `6*lam*phi*`); before, a finite number came from putting the KPZ form factor on the local piece. No tracked
+  notebook or documented number uses such a pair.
+- **Checks** (`tests/test_operator_ir_vertex_species.py`): the k = 3 tree against a direct Fourier quadrature of the
+  second-order response (to 5e-10); the k = 2 tree at a non-zero saddle against the closed form with
+  `m = mu - 2 c2 phi*`, `D_eff = D + 2 c1 phi*` (1e-17); the one-loop term against the lattice simulator, from paired
+  runs (`slow`; within the statistical error); a KPZ gradient vertex with `c2*phi^2` and `lam*phi^3` at a non-zero
+  saddle, and a split local coupling, against the same quadrature; one species switched off against the one-species
+  model; and the one-species models' lowered actions, tables and loop values against values recorded before the
+  change.
+
+### Exact master-equation oracle for jump processes (`dd.master_equation`)
+
+`dd.master_equation(transitions, ...)` (`api/master_equation.py`) solves a lattice jump (continuous-time Markov chain)
+model exactly, with no simulation, as a validation tool for the jump-noise models of the SDE front end. A process is a
+list of `(rate, jump)` transitions on a box of `Z^d`, with rates as strings in the field names, parameters and the
+lattice step `h`, or as callables.
+
+- **Stationary law and cumulants.** A sparse LU with iterative refinement gives `p`; `cumulants(kmax)` returns the full
+  symmetric tensors for `k = 1..4`.
+- **Lag correlations.** `correlation(taus)` gives `C_jk(tau) = <dx_j(0) dx_k(tau)>` (the package's `C_tau` convention).
+  It marches `e^{Dt Q}` with `expm_multiply`, or uses shift-and-invert Arnoldi with one LU for the whole grid. The Krylov
+  dimension grows until two projections agree to `krylov_tol`, and that last change is reported. `integrated_correlation()`
+  gives `int_0^inf C` from one Poisson solve.
+- **Diagnostics on every result.** The residual of `Q^T p = 0`, the probability flux suppressed at the box edge (and the
+  mass of the edge states), the mass clipped by LU round-off, and the Krylov error. A box that cuts the law gives a
+  `TruncationWarning` (`on_truncation='raise'` for an error). Several closed classes (a conservation law), negative rates
+  and oversize boxes are refused; transient states are dropped.
+- **Diffusion limit.** `kramers_moyal(refine=(1, 2, 4))` solves the central-difference Fokker-Planck generator of the same
+  first two jump moments on the lattices `h/m` and extrapolates in `m^-2`. At `m = 1` it is the jump process.
+- **Bridge to `compute_cumulants`.** `me.to_sde()` builds the SDE-front-end model with one state-dependent `Poisson`
+  source per transition (or the Gaussian diffusion), and `me.compare_with_daedalus()` tabulates, cumulant by cumulant,
+  the exact value against the loop-order partial sums. The loop expansion is asymptotic in the jump size `h`: it is
+  expected to converge to the oracle as `h -> 0`, and not to match at fixed `h`, near a bifurcation, at boundaries or in
+  the tails. See `docs/master_equation.md`.
+
+### `SDE.check()`, `SDE.latex()` and caret parse errors
+
+The SDE front end can now show what it derives, and says where an expression is wrong. This is presentation and
+diagnostics only: the action, the mean-field equations and the built models are unchanged (the byte-identical
+snapshot of 23 models still passes).
+
+- **`m.check(k=2, max_ell=1, params=None)`** returns a report (a dict, `SDEReport`) and prints it. It holds the
+  declarations (fields with response fields, parameters, functions, kernels, operators); the derived action split by
+  origin (one term per field and per noise source, with the source type); the mean-field equations; the
+  interpretation corrections, each labelled with its source (Stratonovich -> Ito drift terms, Marcus noise terms with
+  route and order); the vertex table (numbers of response and field legs, coefficient at the saddle, degree, and the
+  loop orders a vertex can enter for `k` external legs); the propagator structure (class, poles, stability, saddle,
+  linear operator, noise matrix); and warnings (a truncated Marcus series or noise CGF, terms that enter the mean
+  field only, the analyzer's warnings). It integrates nothing; a small model takes about a second (the expansion of
+  the action). A model the analyzer cannot expand (a parameter without a default) is reported, not raised.
+- **`m.latex()`** returns `{'sde', 'noise', 'action', 'mean_field'}` as LaTeX strings (`api/sde_latex.py`): the SDE as
+  written (`dx = (...) dt + ... dW`, `dN` for jump sources, the operator form when the left side is not `Dt x`), with
+  `\partial_t` and `\nabla^2` for the operators, `\sum_{j \in E}` for population sums and `x(t - d)` for a delay; the
+  derived action; and the stationary mean-field equations. A Stratonovich noise term is written `\circ dW`, a Marcus
+  jump `\diamond dN`, and a compound-Poisson source shows its jump law. The output is deterministic across runs and sessions.
+  Nothing is compiled.
+- **Caret parse errors.** An expression that is not an expression is refused when it is declared (`equation`,
+  `drift`, `noise` coefficients, `define_function`, `define_kernel`, `point_process`, `extra_action`, and the
+  parameters of a noise source). The message shows the string with a `^` under the failing character, the field or
+  noise it belongs to, and a hint: a missing `*`, an unmatched bracket, a Python keyword used as a name, an
+  undeclared name (with the closest declared one), an operator written inside a function argument or a noise
+  coefficient. The exception types are unchanged (`SDEError`, a `NoiseError` and a `ValueError`). Also new:
+  `api.noise.expression_syntax_problem(text)`.
+- Tests: `tests/test_sde_check_latex.py` (check on an OU quartic, a Stratonovich multiplicative model, a Marcus jump
+  model, a population model and an SPDE through the bridge; deterministic LaTeX; caret errors for typical mistakes),
+  and a README example in `tests/test_readme_snippets.py`.
+- Known cosmetic difference: a model with a call-style `dt(u)` and an operator acting on an expression (`lap(u^2)`)
+  is typeset as `\partial_t u = ... + \dot W` rather than `\mathrm{d}u = (...)\mathrm{d}t + ...`; both are correct.
+
+### Covariance matrix over many fields in one call, and parameter derivatives (k = 2)
+
+`dd.covariance_matrix(model, fields, max_ell, tau_grid=..., derivatives=[...])` (`api/covariance.py`; also
+`dd.Config(covariance={...})` with `dd.run`) returns `Sigma[n, i, j] = <dx_i(0) dx_j(tau_n)>` for every pair of
+`fields`, per loop order (`Sigma_by_ell`) and in total. Before this, the full matrix took one `compute_cumulants` call
+per entry, and each call repeated the expansion, the propagator, the mean field and the poles.
+
+- **Shared stages.** `api.compute.stage_memo()` is a context in which `compute_cumulants` calls at one parameter
+  point (the same model dict, parameter values, Taylor order, cache setting and mean-field options) reuse the
+  expansion, the propagator, the mean field and the poles and residues of the first call. It hands on the objects
+  that call built, so a later call computes what it would have computed alone. A model whose top-level value was
+  replaced since then is a miss. Outside the block nothing is shared, and models with delay kernels share nothing.
+  The diagrams of each pair (one external-leg typing) are enumerated, classified and evaluated once.
+  - At one loop, the two-field OU quartic matrix takes about 0.55x the CPU of the three separate calls.
+  - The four-leg linear Hawkes matrix (`n_1, n_2, v_1, v_2`) takes 0.42x the CPU of the ten separate calls.
+- **Bit for bit.** Every computed entry is the separate `compute_cumulants` result on the same grid, per loop order
+  too. The tests check this on OU quartic two-field, a three-field linear-plus-cubic model and the linear Hawkes
+  population model.
+- **Lower triangle (`pairs='upper'`, default).** The pairs `i <= j` are run, and the `(j, i)` entry is `C_ij(-tau)`
+  wherever `-tau` is on the grid and `tau != 0`.
+  - `tau = 0` and points without a mirror get their own `(j, i)` run on those points only. At `tau = 0` the Ito left
+    limit `C_ji(0-)` is the right limit `C_ij(0+)`, which differs from `C_ij(0)` when a spike train drives the other
+    field. For example, with spikes `n` driving `v`, `C_nv(0) = 0.056` and `C_vn(0) = 0.222`.
+  - `pairs='all'` runs every ordered pair.
+- **Parameter derivatives.** `derivatives=['J1', 'w[0,1]', ...]` (or `{'parameters': [...], 'step': 1e-3,
+  'abs_step': {...}}`) gives `dSigma/dtheta` by fourth-order central differences of the shared pass. The steps are
+  `h` and `2h`, with `h = 1e-3 |theta|`, and each parameter costs four extra passes.
+  - `error` is a conservative estimate: the truncation estimate of the second-order quotient plus a round-off floor.
+  - Against the exact Lyapunov / Frechet derivative of a linear two-field OU, the error is about 1e-11.
+  - At one loop it was compared with plain central differences of separate full-pipeline runs, with `mu1 = -0.4` so
+    that `mu1` moves the saddle. The gap is the plain differences' own `O(h^2)` error: 1.3e-5 relative at
+    `h = 1e-3 |theta|` and 1.3e-7 at `1e-4 |theta|`.
+  - The saddle's sensitivity `dx*/dtheta = -J^{-1} dF/dtheta` is computed by implicit differentiation of the
+    mean-field equations (`dmf`). It is checked against the stencil saddles (`dmf_fd`), and a stencil that crosses
+    to another branch is refused with `CovarianceDerivativeError`.
+  - The differences assume `Sigma` is smooth in the parameter. At a kink, such as `tau = +-d` when differentiating a
+    delay `d`, the error estimate is not a bound.
+  - Exact tangents of Phase J and a complex step were not used. The state-space realization refuses complex inputs,
+    and differentiating the matrix-exponential and pole-cluster routes would mean rewriting them.
+- **Refused.** Spatial models, `t_min`, `spectra`, `points`, `external_fields` and `output_*`. The other
+  `compute_cumulants` options go to every run, and each run keeps its own memory guard. By default each pair's
+  result is released once its values are read (`keep_entries=True` keeps them).
+
+### Grid and numeric options accept Sage numbers
+
+Under the Sage Jupyter kernel every literal is a Sage `Integer`, `Rational` or `RealNumber`, and the one-grid-rule
+change (#70) rejected them: `tau_grid=(-6.0, 6.0, 13)` raised, which failed the example notebooks. The grid
+resolver, `Config.accuracy` and the spectra options (`epsabs`, `epsrel`, `limit`) now read Sage numbers like
+Python and numpy ones. The rule is unchanged: a tuple is a range, a list is literal, and an ambiguous 3-entry
+integer list is refused.
+
+### Declared operators in the SDE front end, and SPDEs from `SDE(..., space=d)`
+
+`SDE` models can now name the operators their equations use, with `m.operator(name, op)` and the operator objects
+of the new module `api/operators.py`: `TimeDerivative()` and `Laplacian()`. Each operator object says which engine
+paths support it, and how each path writes it. That leaves room for gradient / divergence, biharmonic, fractional
+and kernel operators later.
+
+- **Unchanged by default.** `Dt` stays declared as the time derivative. Every existing SDE model gives the same
+  action text, mean-field equations and built model dict, byte for byte. `tests/test_declared_operators.py` checks
+  23 SDE models (OU, Hawkes, point-process, delay, kernel, Stratonovich, Marcus and jump-source models) against a
+  snapshot taken before this change.
+- **Two equivalent spellings.** Product style (`(tau*dt + 1)*v`, `D*lap*u`) and call style (`dt(v)`, `lap(u)`).
+  `dt(x)` gives exactly the text of `Dt*x`. Declaring the time derivative under another name renames it, and `Dt` is
+  then refused. An operator name that collides with a field, a field's `xt` / `dx` / `xstar`, a parameter, a
+  function, a kernel or a population is refused, whichever is declared first. So are built-in names.
+  `noise(..., into={...})` is the same keyword as `couples=`.
+- **SPDEs.** `SDE(name, space=d)` with a `Laplacian()` builds the spatial pipeline's model. It is the same model a
+  hand-written `SpatialModelBuilder` gives: the same dict, an action text equal as an expression, and the same
+  expanded field theory. The tests check this against seven tracked spatial models: both Allen-Cahn models, the 1-D
+  and 2-D reaction-diffusion models, the coupled two-species model, linear diffusion and the conserved model. A
+  one-loop k = 2 run of Allen-Cahn written as `dt(phi) = D*lap(phi) - mu*phi - lam*phi^3` equals the hand-written
+  model bit for bit. Noise is space-time white, `Gaussian(var=..., space='white')`. `SDE.boundary(...)` and
+  `SDE.dyson(...)` pass through to the spatial builder. A Laplacian of an expression (`g*lap(phi^2)`) writes the
+  action in the spatial operator IR (`Lap(phi^2)`, `.operator_ir()`).
+- **Refusals.** With a Laplacian, temporal-only features are refused with a message, never dropped: populations,
+  kernels and delays, point processes and exposed sources, non-Gaussian or time-only noise, the Stratonovich and
+  Marcus rules, and the SDE simulator. A Laplacian without `space=`, and spatial noise in a time-only model, are
+  refused too. The spatial pipeline's own refusals (periodic loops, switch-on transients, reserved names such as a
+  field `x`, UV-divergent subgraphs, the spatial k and loop-order gates, and the `approximate` status of a
+  derivative-vertex loop) are the same as for the hand-written models. Conserved noise
+  (`Gaussian(..., space='conserved')`) is refused; it is not supported yet. So are an operator acting on no field
+  (`lap(mu)`), and an operator (or the engine's `Dt` / `Laplacian` / `Lap` spelling, undeclared) inside a
+  `define_function` body or a noise expression.
+
+### Cold and warm caches give byte-identical cumulants
+
+Before this fix, a run that read its typed diagrams from the on-disk cache (warm) could differ in the last bits
+from the run that wrote them (cold). On a k=3 one-loop sum of 83,068 diagrams the difference was about 3e-14
+relative, with or without `discard`. The diagrams were the same; the order in which they were summed was not.
+
+- **Cause.** A Sage graph does not survive a pickle round trip unchanged. The unpickler re-adds the edges in
+  iteration order, and the sparse backend lists parallel edges newest first, so every round trip reverses each
+  group of parallel edges in `D.edges()`. Above 10 vertices it can also move vertex slots, which changes the
+  order of `G.edges()`. The typed-diagram cache stored the prediagram records as plain Sage graphs, so a warm run
+  saw every multi-edge loop in reverse order. The Linux fork pool of the type-assignment stage
+  (`parallel=True`) returns its typed diagrams pickled, so it had the same problem.
+- **Fix.** Prediagram records are now `PrediagramRecord`s (`engine.enumeration.prediagram_cache`). Each one is
+  still a `(D, G, leaves, internal)` tuple. It pickles the inputs it was built from (vertex insertion order, arcs
+  in label order, leaves, internal; a small `bytes` blob) and is rebuilt by the same code that built it, so the
+  restored graphs are identical to the originals, iteration orders included. Records from certificates
+  (shipped, v2, computed, streamed) are built this way directly, so their numbers do not change. Eager-enumerator
+  records (`use_cache=False` on the temporal path) and legacy v1 `.sobj` cells are rebuilt once on load by
+  `canonical_record`. They keep the same labelled graphs and leaves, but their edge iteration order is fixed
+  anew, so their totals can move once, by rounding.
+- **Cache version.** The typed-diagram cache stage is now `unique_typed_mult_v4_*`. Old `v3` files were written
+  with the reversing pickles, so they are no longer read: the first run of each model recomputes its typed
+  diagrams once.
+- **Memory.** A record costs about 0.4 kB more for its recipe. The prediagram memory estimate is now 11.6 kB per
+  class (was 11.2 kB).
+- **Shipped cells.** The cells in `engine/enumeration/shipped_prediagrams` are unchanged and load to the same
+  records as before.
+- **Test.** `tests/test_cache_state_determinism.py` covers this. It runs cold and then warm in a temporary
+  directory and requires byte-identical totals and per-loop-order values, and the same for a cold run through the
+  fork pool. It also checks that the records survive a pickle round trip exactly at (3,2) and (5,1), and for the
+  eager records.
+
+### Exact spectra, integrated correlators and correlation times (k = 2)
+
+A k = 2 run can now return its spectral and integrated outputs directly, with no lag grid:
+`compute_cumulants(..., spectra={'omega': ..., 'T': ...})`, `dd.Config(spectra=...)`, or the YAML key
+`question.spectra`. The values are in `result['spectra']`; for a live result, `dd.spectra(result, omega, T)` gives the
+same values afterwards. Each output is given per loop order and in total:
+
+- the spectrum `S(omega)` on a frequency grid, and `S(0)`;
+- the windows `int_0^T C` and `int_{-T}^0 C` for each `T`;
+- the one-sided integrals to infinity;
+- `C(0)`;
+- the correlation time `tau_c = int_0^inf C / C(0)`.
+
+`tau_grid=np.array([0.0])` is enough for the run, so a spectrum no longer needs a dense lag grid. With a warm cache,
+a one-loop OU quartic run with spectra takes about 0.5 s.
+
+- **Exact route.** The outputs come from the state-space matrix-exponential triples of `api/me_output.py`:
+  - `S(omega)` and the integrals to infinity: one triangular resolvent solve per block.
+  - `int_0^T C`: the augmented exponential `exp([[G, x0], [0, 0]] T)`. It has no cancellation at small `T` and needs
+    no inverse of `G`.
+
+  No pole, residue or quadrature is involved. Against a 384-point Gauss-Legendre quadrature of the package's own
+  `C_tau`, OU quartic agrees to about 1e-15 at one and two loops. With colour noise 1e-9 from a double pole, and at the
+  exact double pole, the tree agrees with 50-digit references to 1e-13.
+- **Conventions.**
+  - `S(omega) = int C(tau) exp(+i omega tau) dtau`, with no `1/2pi`. For a cross pair this is
+    `<x1^(omega) x2^(omega)*>`, the `(1, 2)` entry of `H Q H^H`, and `S_21 = conj(S_12)`.
+    `Cumulant.spectrum` keeps its opposite sign: `S(omega) = Cumulant.spectrum(-omega)`.
+  - A shot-noise spike `w delta(tau)` at `tau = 0` is the flat floor `w` in `S`. It is reported as `delta0` and is in
+    neither window, so `S(0) = integral_inf + integral_inf_neg + delta0`. Spikes off `tau = 0` are counted inside
+    their window.
+  - `C0` is the Ito left limit `C(0-)`.
+  - `tau_c_by_ell[l]` is the correlation time of the cumulant truncated at order `l`.
+- **Fallbacks.**
+  - A loop order without triples (the pole engine, or the pole-cluster deformation) is computed by adaptive QUADPACK
+    quadrature of its Phase J callables. Every value then has an error estimate (`error_by_ell`, `abs_error`), and an
+    `MEFallbackWarning` is given. `method='exact'` refuses such orders instead, and `method='quad'` forces quadrature.
+  - The exact delayed tree of a delay model gives `S` and the infinite integrals exactly, from its Laplace transform.
+    Its finite windows are computed by quadrature, with an error estimate.
+  - Padé loops are exact for the approximant. A note gives the approximant's estimated error, `result['delay']`.
+- **Refused before the run.** k != 2, spatial models, `t_min`, `discard` other than False, and `output` other than
+  `'cumulant'`.
+- **After the run.** A `C` that does not decay gives NaN for `S` and the integrals to infinity, with the reason in
+  `notes`; the finite windows are still given. A refusal at this stage, such as `method='exact'` without triples,
+  keeps the result, records `{'status': 'refused', 'reason': ...}` and gives a `SpectraWarning`.
+- **Saved files.** `save_npz` writes `spectra_*` arrays.
+
+### Mean field: `erf`, `arctan` and `heaviside` in a drift
+
+A drift (or any `.equation` right-hand side) that used `erf`, `arctan` or `heaviside` stopped the saddle solve with
+`NameError: name 'erf' is not defined`, on Sage 10.8 and 10.9. The expression parser accepts these functions, but the
+numpy namespace in which the mean-field residual rows are compiled (and the Sage namespace of the linear stability
+analysis) did not carry them. Both tables now carry every function the parser accepts in a drift: `exp`, `log`,
+`sqrt`, `sin`, `cos`, `tan`, `tanh`, `sinh`, `cosh`, `arctan`, `erf`, `heaviside`, `abs`, `gamma` and `factorial`,
+plus `sign` and a bare `e`. The vertex expansion evaluates the text in Sage's own namespace and was never affected.
+The `set_mf_equation` saddle path (point processes) was not affected either.
+
+- **Bare field in a population-less model.** The linear stability now unwraps a size-1 field before calling a Sage
+  function, so `erf(x)`, `sign(x)` and `abs(x)` of the bare field work (a compound argument
+  such as `exp(-x)` already did).
+- **Unsupported functions are refused up front.** A call of any other name in an equation (a formal function, or
+  one the parser let through that has no numeric implementation) now raises
+  `UnsupportedMeanFieldFunctionError` (a `ValueError`) before the first residual is evaluated, naming the function
+  and listing the supported ones. It no longer fails later with a `NameError` from inside the compiled rows.
+- **`heaviside(0)` is 0.** The step takes the package's Itô value Θ(0) = 0, the same one Phase J applies to a
+  constant constraint row and the equal-time k = 2 point (the left limit τ → 0⁻). Sage leaves `heaviside(0)`
+  unevaluated, so the action fixes no other value. The point-process simulator used 1 at 0 and now uses 0, so the
+  simulator, the mean field and Phase J agree; the two differ only when a step's argument is exactly 0.
+- **A saddle on the jump of a step is refused.** If a `heaviside(arg)` has `arg` equal to 0 at the selected saddle
+  (to 1e-10 of its own terms), the expansion about the saddle needs the step's slope, a Dirac delta at 0, which does
+  not exist. The solve now says so (`UnsupportedMeanFieldFunctionError`); before, the run stopped deep in the
+  propagator with `TypeError: unable to simplify to complex approximation`. A saddle off the jump has slope 0 there.
+
+Tests: `tests/test_mf_special_functions.py` (one-field drift per function against an independent `scipy` root and
+derivative, Θ(0), the refusals, and a k = 2 tree run for `erf`, `arctan`, `heaviside` and `erf(arctan(x))`).
+
+### SageMath 10.9
+
+Daedalus now runs on, and is pinned to, the SageMath 10.9 stack. `environment.yml` (which CI uses) pins sage 10.9,
+python 3.14.3, numpy 2.4.4, scipy 1.17.1, sympy 1.14.0 and numba 0.68.0 (llvmlite 0.50.0). It also requires
+pip >= 26.2.2 and certifi >= 2026.10.19, the security minimums from the October 2026 pip / certifi CA incident. It
+also pins setuptools 82.0.1. The conda sage 10.9 / Python 3.14 environment does not bring setuptools along, and
+without it pyximport has no `distutils`. The compiled enumeration then falls back to the pure-Python path, with a
+warning. The
+`extras` numba range is now `>=0.61,<0.69`. The example notebooks declare the `sagemath-10.9` kernel.
+
+- **numpy 2.4.** `np.trapz` was removed, so every use is now `np.trapezoid`, which numpy has had since 2.0. In the
+  library this affects the spatial inverse transforms (`spatial_correlator`, `pipeline_bridge`) and
+  `Cumulant.spectrum`.
+- **Sage 10.9 Maxima bridge.** A noise expression that calls `factorial(...)` or `gamma(...)` now uses Sage's own
+  function. This matters because Sage prints `gamma(1 - Y)` as `factorial(-Y)`, for example in a CGMY mean with a
+  parameter-named `Y`. Before, the parser made a formal function with the same name. Sage 10.8 accepted that, but
+  10.9 stops with "operator mismatch in sr-to-maxima translation". This affected CGMY and
+  `TemperedStableSubordinator`. The change applies only to calls, so a parameter can still be named `gamma`. A
+  `CGF(...)` text may now call `gamma(...)` / `factorial(...)`; before, these were refused as undeclared names.
+- **Reserved function names (breaking).** `SDE.define_function` now refuses the names `gamma` and `factorial`.
+  Rename such a function, for example to `gamma0`. In a noise expression, a call of either name now means Sage's own
+  function, so a user function with that name would be silently replaced there. Before, a user function `gamma(v)`
+  in a noise rate failed with a misleading "saddle does not satisfy its own equations", on Sage 10.8 as well, while
+  the same function in a drift worked.
+- **No number moved beyond round-off, except one documented case.** Each comparison below ran the same code under Sage 10.8 (py 3.13.7, numpy 2.3.2, scipy
+  1.15.2, sympy 1.13.2, numba 0.65.1) and under Sage 10.9:
+  - **Tracked zoo, default engine.** 21 entries ran. 12 are bit-identical, and 9 differ by round-off only. The
+    largest relative move is 7.5e-15, on one tau = 0 element: 1.6e-18 absolute on 2.2e-4 (array max 1.5e-3). Every
+    other move is at most 9e-16. Analyzer codes are identical. 6 entries refuse on both stacks with the same error
+    (memory budget, UV divergence, pole-free propagator). One entry did not run: it takes more than 50 minutes.
+  - **Public exact-oracle suite and frozen-baseline tests.** 105 recorded `compute_cumulants` calls. Every value is
+    bit-identical or within 6.3e-16 relative. Under 10.9, the slow tests also reproduce the frozen zoo baseline to
+    1e-13.
+  - **Mean-field saddles near ties.** 7 drifts tested, among them a 1e-14 bistable asymmetry, a 1e-10 pitchfork, a
+    near-double root and tanh / exp ties. Roots, root order, the selected saddle and the k = 2 one-loop cumulants are
+    all bit-identical.
+  - **Caches.** A `saved_models/` cache written under 10.8 loads under 10.9 and gives bit-identical results.
+  - **One larger move.** The two-neuron delayed-alpha network of the slow tests (Padé loops at the automatic order,
+    which reaches n_max = 16 with an estimated error of 1.4e-5) moves 5.1e-12 relative at one loop (tree: 3e-15).
+    The cause is the automatic order's adaptive truncation. Its tolerance for order 16 is computed from the
+    lower-order error estimates, which are differences of approximations and move 3e-11 between the stacks. At a
+    fixed order the move is round-off: 2.0e-14 at n = 16 and 5.6e-15 at n = 8, against 8.3e-15 / 6.0e-15 for a
+    1-ulp change of the delay on 10.9 alone. On the automatic route, that same 1-ulp change on 10.9 alone moves the
+    one-loop value by 9.0e-13. The voltage and builder forms stay bit-identical on each stack.
+- **Slow test made deterministic.** The bit-identity test for that network now runs without the wall-time cap
+  (`delay={'wall_max': inf}`). On a slow CI runner, the predicted cost of the order-16 step (about 1025 s) passed
+  the default 900 s for one of the two forms only, so the forms were compared at different orders.
+
+## 0.3.1 (2026-10-21)
+
+The Marcus rule for jump and non-Gaussian noise (`SDE(...).interpretation('marcus')`, exact coefficients for affine
+couplings), a mean-field fix for saddles that sit exactly at zero, and evaluate-and-discard for k >= 3 runs with fixed
+evaluation points. Entries are newest first.
+
+### Evaluate-and-discard at k >= 3
+
+`discard=True` / `'auto'` now works for k >= 3 runs whose evaluation points are known up front. Before, every
+k >= 3 diagram kept its lazy point callable, about 45 KB each, so a large one-loop run could hit the run-growth
+guard even though no single diagram was large.
+
+- **Points.** `compute_cumulants(points=...)` takes the `(n, k)` external-time tuples the result will be read at
+  (duplicates are dropped). `tau_grid=[0.0]` with `discard` means the equal-time point. `dd.run` passes the points
+  it will read: those of its slices, of the runs with permuted legs (cumulants with legs of different fields), of
+  the full grid (`kpoint_full_grid`) and of the moment's cumulant blocks.
+- **What is kept.** Each diagram is evaluated at those points right after it is built, one call per point (as a
+  `discard=False` result is read). Then it is released and its charge is refunded. The values are bit-identical to
+  reading a `discard=False` result at the same points, and the summation order is unchanged.
+  `result['C_points']` / `result['C_points_by_ell']` hold the values at `result['points']`. The callables answer
+  those points only and raise `DiscardedDiagramsError` anywhere else.
+- **Delay kernels.** With the automatic Padé order, a discard run also carries the order controller's four sample
+  points (they appear in `result['points']`). The controller then estimates its error at the same points as without
+  discard, and picks the same order.
+- **`'auto'` mid-run.** As before, `'auto'` turns on when the pre-pass estimate is over the budget and the largest
+  diagram fits. It now also turns on mid-run: when the estimate is under the budget, the run starts with the
+  callables kept. At the first diagram boundary where measured growth exceeds `DISCARD_AUTO_GROWTH_FRACTION` (0.5)
+  of the budget, it switches. The diagrams built so far are evaluated at the points in diagram order and released,
+  so the values are the same. This applies to k = 1, 2 as well. A loop order finished before the switch keeps its
+  callables. `result['phase_j_memory']['discard_switched_at']` records where the switch happened.
+- **Messages.** The growth guard's refusal now says when evaluate-and-discard applies to the run. For a k >= 3 run
+  without points, it says what it needs (`points=`). The pre-pass refusal says the same when the largest diagram
+  fits.
+
+### Mean field: a saddle at an exact 0 whose rows cancel to round-off is found
+
+`solve_mean_field_dae` refused a model whose exact saddle is the origin when the drift rows only cancel there to
+round-off, for example `(a - c) + c e^{-x} - a e^{x}` with the constants split across several rate terms. Every run
+stopped at `G2_NO_SADDLE` ("no MF fixed point found from 64 seeds"). This hit the SDE front end with
+state-dependent `Poisson` sources coupled to several fields, and hand-written `TemporalModelBuilder` rows in the
+same form. There were two causes.
+
+- **Acceptance.** A root was accepted when each residual row is below `1e-7` of the row's linear scale
+  `sum_j |J_kj| |x_j|`. At a root whose components are 0, that scale is 0 (or round-off), so a residual of a few
+  ulps was refused. A row whose linear terms are themselves round-off is now satisfied when its residual is
+  round-off of its own terms (16 ulps of `|lhs| + sum |rhs terms|`, the allowance the zero snap and the
+  finite-difference Jacobian already use). Rows with a linear scale above round-off keep the relative test.
+  Accepting round-off there would admit points far out in a decaying drift's flat tail, where `x = x + f(x)` sits at
+  the round-off of `|x|`.
+- **The hybrid solve.** `hybr` stops on a step relative to `x`. Converging to an exact 0 against a round-off
+  residual floor, it never passes that test and reports no progress, so the start was dropped. Such a point is now
+  kept only when the whole vector collapsed toward 0 (below `1e-8` of the seed) and every row is at its round-off;
+  the refinement and acceptance above decide.
+
+New tests in `tests/test_mf_exact_zero_root.py`: a two-node shot-noise model with the saddle at `(0, 0)` to
+round-off, built both in the SDE front end and by hand with `set_action_text`. The one-loop results agree, and the
+tree matches the Lyapunov covariance to `1e-10`. Two rate splits of the same drift are covered. Further tests cover
+a round-off zero next to a nonzero field, and a round-off zero among other roots. They also check that 0 is still
+refused when it is not a root, that a shifted root with terms `1e3` times the drift is found, and that no flat-tail
+point displaces the stable root of a bistable drift.
+
+### Marcus rule: exact noise terms for affine couplings, and a sharper truncation advisory
+
+Under `interpretation('marcus')`, a jump source whose coupling is affine in its own field now gets its noise term
+exactly from the jump law's mgf. Before, it was a moment series in the jump size. This covers `(a + b x) <> dL`,
+and also vector couplings where each component is affine in its own field or constant.
+
+- **The exact term.** The flow is closed form: `phi_z(x) - x = (x + a/b)(e^{bz} - 1)`. So the coefficient of
+  `(xt (x + a/b))^n / n!` is `lam E[(e^{bz} - 1)^n]`, built from mgf values. It is kept to `SDE.series_order`
+  response legs. A run needs `SDE.series_order >= k + max_ell`, because that is how many response legs its vertices
+  can use; `compute_cumulants` refuses a lower order by name. The series route still needs `k + 2*max_ell`.
+- **Why it matters.** The old series diverges at degree `n > 1/(|b| th)` for a multiplicative coupling with
+  exponential jumps, even though the exact coefficient is finite. Take `b x <> dL` with `Exponential(th)` jumps. The
+  advisory fired for essentially every such model, and the high-degree vertices were unreliable. On the exact route
+  that model's saddle equals the exact mean to `1e-16`, and the loop series converges to the exact covariance with
+  the `ell >= 4` tail (`3.1e-8` at `max_ell = 3`). No advisory fires.
+- **No cancellation for the common laws.** Exponential, Poisson and other exp-sum or rational mgfs give one-fraction
+  coefficients, for example `lam n! th^n / prod_j (1 - j b th)`.
+- **Laws with no one-fraction form** (Gaussian or non-integer Gamma jumps) give an alternating mgf sum. That sum can
+  lose digits at small `b`. `compute_cumulants` measures this rounding and warns past `1e-10`, naming the remedy:
+  the new `SDE.marcus_route('series')` (also `sde.marcus_route` in configs). The series converges fast there.
+- **Missing mgf.** If the jump law's mgf does not exist where a usable vertex needs it (`E[e^{n b z}] = inf`), the
+  run is refused before the mean-field solve. The message names the degree. A degree that `(k, max_ell)` cannot
+  reach is recorded as `mgf_degree_limit` instead. Poles of even order (Gamma(2) jumps, for example) are found too:
+  the check uses the real roots of polynomial bases and the unexpanded CGF. The refusal is conservative: a
+  covariance that happens to need only low mgf values, such as one with a linear drift, is refused as well.
+
+Other couplings (non-affine ones, or affine ones that read another moved field, such as a rotation) keep the series
+route.
+
+The advisory (`result['marcus_truncation']`, `MarcusTruncationWarning`, G6) now counts only the vertices the run can
+use. Each term is expanded about the saddle into vertices `xt^r dx^q`, and a vertex counts only if
+`r + q <= k + 2*max_ell` (loop counting) and `r <= k + max_ell` (loop grading of the response legs). For example, an
+omitted degree-8 vertex no longer warns at `k = 2, max_ell = 1`. Rows now carry `route` (`'series'` or `'exact'`)
+and `admissible`, and `relative_by_degree` is keyed by the response degree `r`.
+
+Gaussian-only and additive models are unchanged, still byte-identical to `'stratonovich'` and Ito.
+
+### The Marcus rule for jump and non-Gaussian sources: `SDE(...).interpretation('marcus')`
+
+A multiplicative jump `g(x) <> dL` now has a Marcus interpretation. A jump `z` moves the state along the flow of the
+coupling, `x -> exp(z G) x` with `G = sum_i g_i(x) d/dx_i`. A conductance-type jump `-w (V - Es) <> dN`, for example,
+takes `V - Es` to `e^{-w} (V - Es)`, so it never crosses `Es`. The Ito jump `(1 - w)(V - Es)` does cross it when `w > 1`.
+
+The action stays Ito-ordered, because it is built from the generator. A source with cumulant rates `kappa_k` contributes
+`sum_k kappa_k/k! D_k`, with `D_k = e^{-xt.x} G^k e^{xt.x}`, in place of `K(sum_i g_i xt_i)`. Enumeration and Phase J
+are therefore unchanged.
+
+- **Gaussian sources and Gaussian parts of a sum** take the existing Stratonovich conversion. A Gaussian-only model gives
+  exactly the `'stratonovich'` action, equations and notes.
+- **Jump sources with a constant coupling** are unchanged, since the flow of a constant field is a translation. A model
+  with only additive jumps gives exactly the Ito action.
+- **Jump sources with a state-dependent coupling** carry the series to `SDE.series_order`. Its theta-linear part (the
+  mean drift) enters the action once and the mean-field equations once, as for any non-Gaussian source.
+  `compute_cumulants` sizes the first omitted term at the saddle, per response degree up to `k + 2*max_ell`, and
+  stores the result in `result['marcus_truncation']`. Above `1e-10` it warns (`MarcusTruncationWarning`) and adds the
+  G6 finding `G6_MARCUS_TRUNCATION_LOW`; otherwise it adds `G6_MARCUS_TRUNCATION`.
+- **Rates.** A state-dependent rate is the pre-jump rate and stays outside the flow.
+- **Refused under Marcus, with messages:**
+  - exposed sources;
+  - a point process whose spikes enter an equation with a state-dependent coefficient or size;
+  - couplings that read other units of a population (joint jumps);
+  - state-dependent `Cumulants` and `CGF` sources, whose Gaussian part cannot be told from their jumps;
+  - moment-series jump laws below the series order;
+  - spatial models (`Policy(interpretation='marcus')`).
+- **`'stratonovich'` with a jump source** still refuses, and its message now points to `'marcus'`.
+
+The simulator (`SDE.simulate`) now handles jump sources coupled to fields:
+
+- **Ito:** the pre-jump coupling times the increment.
+- **Marcus:** the exact flow of the coupling over the step's increment (the flows of one source compose). It uses the
+  closed form `x + psi_z(A) b(x)` for an affine coupling, and DOP853 at `rtol 1e-11` otherwise.
+- **Gaussian sources under `'stratonovich'`/`'marcus'`** take the Ito drift correction.
+
+`'marcus'` is accepted by `config_run` (`sde.interpretation`, `policy.interpretation`, and a new `sde.series_order`) and by
+the analyzer's convention ledger. Models without `'marcus'` are unchanged (no numbers move).
+
+## 0.3.0 (2026-10-20)
+
+The release after the full-codebase audit (142 root causes; 124 fixed with a test). Highlights: the state-space Phase J
+engine is the default and is unit-invariant; tau = 0 is the exact Ito left limit; one multi-root mean-field solver; delay
+kernels, point processes and a noise library; exact equal-time spatial loops; honest memory guards on every pool; safe
+parallelism (macOS never forks; threads and spawned workers, bit-identical for any worker count); byte-identical results
+across processes and hash seeds. Grouped Phase J and 23 rollback switches are retired. Entries are newest first; each
+lists the public numbers it moves.
+
+### Faster mean-field residual: rows compiled once, one error state per call
+
+A mean-field solve evaluates its residual thousands of times: the multi-start hybr runs, the seed-scale search of
+fix-final-mf-seeds, and the Newton refinement. Each call used to re-parse every row's equation text with
+`eval(str)` (twice per row, once per side), enter a numpy error-state context per row, and unwrap each value through
+`asarray(...).reshape(...)`.
+
+Each row is now compiled once as `(lhs) - (rhs)`, together with its term-size form. The error state is entered once
+per call, a scalar row is unwrapped directly, and `define_function` expressions are compiled once. The arithmetic is
+the same (lhs, then rhs, then the difference), and a check on `ou_quartic_two_dim_color_corr` and
+`dendritic_quad_soma_sigmoid` (k=2, one loop) gives bit-identical saddles and cumulants.
+
+Load-independent measure: Python calls of one `analyze` of `ou_quartic_two_dim_color_corr` (cProfile, warm expand
+cache) were 1,315,523 before fix-final-mf-seeds and 1,595,299 with it (+21 %). They are now 944,560: 28 % below
+the earlier figure and 41 % below main. The residual call count is unchanged (21,778), since the scale search's
+2,976 extra evaluations stay. Each call is now much cheaper: under load, that model's mean-field solves went from
+10.8 s to 2.9 s.
+
+### Speed-bound tests measure CPU time, not wall time (test hygiene)
+
+`test_analyze.py::test_fast_and_leaves_model_unchanged` (each model under 10 s), the two cold-build tests of
+`test_cold_build_jump_models.py`, `test_expand_cache.py` (warm run at least 3x faster than cold),
+`test_expand_nonpolynomial.py` (two time budgets) and the refusal-is-instant check of `test_memory_guards_w8.py` measured wall
+seconds, so a loaded machine (several test processes, a long pipeline) failed them with unchanged code. They now use
+`tests._cputime.CpuClock`: CPU seconds of the test process and its children (Sage's Maxima helper, through `psutil` when it
+is installed), with the same limits. No library change.
+
+### Decisions after the final verification (W2, W5, F2, F6)
+
+- **`dd.run` k ≥ 3 slices are evaluated at the exact tie (F2).** A slice point where the swept leg meets another leg
+  (τ = 0, a base lag) is now evaluated with every leg at its nominal time, the tie resolved by the engine's tie order
+  with the swept leg listed last (`daedalus._kpoint_slice_point`): the left limit of the slice, exactly, as the k = 2
+  τ = 0 point has been since #48. Before, the pinned legs at base lag 0 sat at −1e-6 and the swept leg 1e-6 below
+  the leg it met, an O(rate × 1e-6) error that was not unit invariant. Legs of different fields take one more
+  `compute_cumulants` run with the permuted `external_fields` (only when a tie occurs). The same rule applies to the
+  full grid (`kpoint_full_grid`: a leg at τ = 0 is at 0, the tie order decides), the moment outputs
+  (`output='moment'` / `'central_moment'`, blocks of 3 or more legs) and `me_output.slice_me` (default `eps` 0).
+  `DAEDALUS_TAU0=nudge` restores the old placement for k ≥ 3 too. New result key `_kpoint_slice_orders` (the leg
+  order of each slice point). Checked against the exact tree third cumulant of x' = −μx − gx² + √(2D)ξ (one cubic
+  vertex, mpmath): 4.8e-16 at every point, tied and untied, base lags [0, 0], [0, 0.5], [0.5, 0] (the nudge: 4e-7);
+  with legs of different fields (single_population_spike_reset_test ⟨n₁ v₁ n₂⟩) the tied point equals the left
+  limit of its slice, not the right one (a jump of 7x).
+  **Numbers that move** (k ≥ 3 slices of `dd.run`, relative to each slice's maximum, τ ∈ {−1, 0, 0.5, 2}):
+  ou_quartic k = 4 one loop: 1.1e-7 .. 4.6e-7 (5.7e-12 at τ = 0); single_population_linear_delta_spikes_test k = 3
+  tree: 4.9e-9 .. 2.7e-7; single_population_spike_reset_test k = 3 tree ⟨n₁ n₂ n₁⟩: 2.7e-8 .. 2.5e-6;
+  ou_quartic_coupled k = 3 (symmetric, identically 0): unchanged. Saved k ≥ 3 slice results move by the same amounts.
+  `compute_cumulants`, `total_C` and every k ≤ 2 number are unchanged. Zoo A/B (separate processes, warm-up
+  discarded, `use_cache=False`, base main 3053a45): every runnable entry bit-identical except
+  `dendritic_quad_soma_sigmoid` 1.5e-16 (main's own cross-process scatter); the k ≥ 3 entries evaluate `total_C` at
+  fixed points.
+- **`Cumulants([...])` above its declared order warns (W5).** A `Cumulants` source gives cumulants only up to
+  `1 + len(kappas)`; higher ones are 0 (a formal truncation). Now `Cumulants.cumulant(m)` above that order warns once
+  per source (`api.noise.CumulantTruncationWarning`), `SDE.build()` records `model['noise_declared_orders']`, and
+  `compute_cumulants` warns once per source when `k + 2*max_ell` can reach a noise vertex above the declared order.
+  No number moves.
+- **The simulators read `PHASE_J_MEM_BUDGET_GB` (F6).** `simulate(max_bytes=None)` (point-process front end) and
+  `simulations.coupled_rd_1d_sim.simulate_coupled_rd_1d(max_bytes=None)` use the Phase J budget rule: the variable
+  when set (`off` / `none` / `inf` / `unlimited`: no limit), else the default budget. Before, an 8 GB setting still
+  refused at the 6 GB default. An explicit `max_bytes=` still wins.
+- **A tracked two-field OU quartic model (W2).** `models/ou_quartic_coupled.model.py`: two OU variables with cubic
+  restoring terms, coupled linearly, white noise (the model of `test_phase_j_setup_fastpath`'s inline twin, same
+  numbers bit for bit). The two zoo entries of `tests/tools/phase_j_zoo_baseline.py` that ran a local, untracked model
+  now run it (`ou_quartic_coupled-k2-l2-xx`, `-xy`; values bit-identical to before). They have no frozen pre-M1
+  baseline value (the legacy baseline test lists them in `_ADDED_AFTER_FREEZE`); their values are pinned in
+  `tests/fixtures/zoo_ou_quartic_coupled.npz`, and the analyzer's golden table gains the model. The simulator
+  `simulations.ou_langevin_sim_numba.sim_ou_quartic_two_dim_numba` is renamed `sim_ou_quartic_coupled_numba`
+  (no alias; scripts that import the old name need a one-line local alias), and the stored model listings of
+  `notebooks/model_builder*.ipynb` / `model_runner.ipynb` name the tracked file.
+
+### Results are byte-identical across processes; direct tests of the mean-field root tolerance; doc fix (final determinism pass)
+
+- **Cross-process determinism (FINAL N9).** Runs were identical within a process but scattered by 1-4 ulp from one process
+  to the next (dendritic 4 variants, spike_reset 2-3, cubic_alpha 2, quad_exp rarely), whatever `PYTHONHASHSEED` was.
+  Root cause: Pynac (Sage's symbolic engine) orders the operands of a product by a symbol hash that is drawn afresh in every
+  process, so `(a1*a2*vstar2).subs({a1: 2.5, a2: 3.7, ...})` multiplies the floats in a process-dependent order. A
+  four-line script reproduces it. The Phase J prefactor of every diagram was formed that way (`cp.subs(num_params)`), so
+  the last bit of the prefactor, and of everything built from it, differed between processes. `engine.core.detnum.numeric_subs`
+  now evaluates a closed form in the parameters itself: Python doubles, product operands in a canonical order (sorted by
+  text), sums rounded exactly (`math.fsum`); an expression with a symbol the substitution does not cover falls back to
+  `.subs`. The prefactor sites of `final_integral.py` use it, and so do the other numeric substitutions there (kernel rates, noise-kernel
+  coefficients, the retardation probe); the ones with a free time or frequency symbol keep `.subs`. Verified: spike_reset one loop 9 of 9 processes byte-identical
+  (3 variants before), dendritic and quad_exp 6 of 6 (4 and 2 before). Zoo values against the previous main
+  (one process each): dendritic 1.5e-16, quad_exp 1.4e-16, quadratic_hawkes_alpha 1.2e-16 relative, every other entry
+  bit-identical; three separate serial processes of the whole zoo agree to the byte on every entry that runs. New tests (`tests/test_audit_w9_determinism.py`) run separate processes
+  and compare bytes: the substitution on its own, and the one-loop spike_reset cumulant end to end.
+- **Direct tests of the mean-field root tolerance (FINAL N12).** `_ROOT_RTOL` 1e-7 -> 1e-4 survived every mean-field test
+  file (1e-2 was killed by one indirect test). `tests/test_audit_w9_mf_mutants.py` feeds `_refine_root` closed-form
+  systems (two rows disagreeing by a relative 3e-5 / 3e-3, the same in units of 1e9 and 1e-9, and a 1e-8 gap that must be
+  accepted) and kills the mutants 1e-4, 1e-2 (too loose) and 1e-9, 1e-12 (too tight).
+- `docs/phase_j_unbounded_exact.md` no longer describes the retired Phase J switches in the present tense (FINAL N10).
+- **The deduplication representative no longer depends on `PYTHONHASHSEED` (FINAL decision W3, audit CON-10).** The external-leg
+  permutations of a typed-diagram enumeration came from a `set` of tuples of strings, whose iteration order changes with the
+  hash seed; the deduplication keeps the first diagram of each class, so a two-field model's loop cumulant took two byte
+  variants across seeds 0-5. `type_assignment._distinct_permutations` now returns them in a canonical content order
+  (`sorted`). Verified: the two-field one-loop and two-loop cumulants are byte-identical across seeds 0-5 (two variants
+  before); eight zoo entries (spike_reset, linear_hawkes, multipopulation_test, quad_exp, dendritic, ou_quartic_colored,
+  quadratic_hawkes_alpha, ou_quartic k3 l2) identical across seeds 0-3. No frozen baseline needed refreezing: every
+  baseline test passes at its tolerance. New test in `tests/test_audit_w9_determinism.py` (six processes, seeds 0-5).
+
+### Unit invariance of the state-space engine and the analyzer (final check)
+
+Found by exactly rescaled twins of the 13 tracked temporal models (time units 1e-9 .. 1e9, field units 1e+-3) and of
+inline models. The state-space engine lost real digits in slow time units, and its accuracy estimate R and several
+analyzer gates changed with the units. All 13 tracked models now agree with their twins to <= 4e-15 (one loop,
+except `ou_quartic_colored` at a time unit of 1e9: 4.8e-13, unchanged from main). R stays within a small factor of
+the unscaled run's; the mean-field root choice of two models is fixed separately (fix-final-mf-seeds).
+
+- **Realization in the model's own units** (`api._realization`, `statespace._balance_siso`): the propagator is
+  realized in a normalized frequency `s / w0`, where `w0` is a power of two near the fields' own rates (the median
+  `|K0/K1|`). Its rows and columns are equilibrated by powers of two (the fields' units), and the result is mapped
+  back exactly. Each entry's augmented balancing now compares `|a|` and `|b||c|` relative to their own sizes, not
+  raw. Before, the coefficients of the realization carried different powers of the time unit, and balancing left
+  the entries graded (`a_21 = 6e-4` next to rates 1e-9). The exponentials then lost digits: the two-field colored
+  OU tree was 6e-11 off at a time unit of 1e-9, and the `single_population_quad_exp_test` one loop 3.4e-8 off. Both
+  are now within 1e-15, as on the pole engine. In fast time units, a model whose spike rates carry the time unit
+  and whose voltages do not no longer looks 'graded'. Its a posteriori check had added a spurious 5e-4 .. 8e-4 to R,
+  raising `G6_ACCURACY_LOW` on an exact result (`linear_hawkes`, `multipopulation_test`, `quadratic_hawkes_alpha`,
+  `single_population_quad_exp_test` at a time unit of 1e6 and up).
+- **G6 accuracy estimate per run** (`api.compute`): the error-estimate sums are reset around a run and restored
+  afterwards, as the maxima already were. Before, the run's sum was the difference of two process-wide totals, so a
+  run in slow units after one in unit time got R = 0.
+- **G5 regime gate** (`_tree_sigmas`): underdamped poles were merged after rounding to 9 decimal places in
+  absolute terms, so a model with rates ~1e-12 rounded every pole to 0 and the sort then divided by zero. The error
+  was caught as `INTERNAL_ERROR` and the regime check was skipped silently, on both engines. Poles are now merged
+  at 1e-9 of the pole scale.
+- **Saddle stability with fields in very different units** (`api._mean_field_dae.linear_stability`): the linearized
+  pencil is equilibrated before QZ (rows and columns scaled by powers of two, which leaves its eigenvalues unchanged).
+  With three fields in units 2e-6, 2.3e5 and 3.1e3, the entries spanned about 1e-11 .. 1e11. QZ is backward stable
+  only normwise, so it lost the small entries: the exactly rescaled stable saddle was refused as
+  `G2_UNSTABLE_SADDLE`, with eigenvalues `[+0.888, -2.94, -1.15]` instead of all negative. The eigenvalues now agree
+  with the unscaled model to 1e-9, and the saddle to 1e-12.
+
+Numbers that move: state-space results at round-off level (the realizations are formed differently), the G6
+accuracy estimate R, and the linearization eigenvalues at round-off level. Zoo A/B (23 runnable public entries,
+`use_cache=False`, base main a46ddcf): 15 bit-identical; `quad_exp` 2.3e-15, `dendritic_quad_soma_sigmoid`
+1.5e-16, `quadratic_hawkes_alpha` 1.7e-16, `spike_reset` k=2 4.5e-16 relative; analyzer codes identical; R moves
+at most 1.4 % (`quad_exp`, `quadratic_hawkes_alpha`); the 5 entries that refuse do so identically on both sides.
+
+### Mean field: seed boxes from the model's own equations, equilibrated Newton steps (final check)
+
+Exactly rescaled twins of two tracked models picked a different mean-field root, or the right root to only ~1e-10.
+
+- **Seed boxes** (`api._mean_field_dae._equation_scales`): each state variable's box now comes from the zero of its
+  own equations. Starting from 0, each variable in turn is set to the zero of its rows nearest to 0 along that line,
+  bracketed over the decades 1e-30 .. 1e30 and then bisected to full precision, for three sweeps. This scale moves
+  exactly with the variable's units, so the seeds do not depend on them. The largest-parameter heuristic is kept
+  only for a variable whose rows have no sign change. Before: `single_population_spike_reset_test` with the voltage
+  in units of 1e3 (Em, w times 1e3) seeded the spike rates around 1e4 and returned the negative-rate root
+  n1* = -3.345, which stopped the run with `G4_NEGATIVE_VARIANCE`. `dendritic_quad_soma_sigmoid` with time in units
+  of 1e-3 returned an unstable root (`G2_UNSTABLE_SADDLE`). Both now return the same root as in the original units,
+  to 1e-14.
+- **Root order without a linearization**: for saddles declared with `.set_mf_equation`, or `.equation` rows
+  without Dt terms, nothing classified stability. The roots were then ordered by their value nearest to 0, which
+  can select an unstable root now that the search finds every root. They are now ordered by the relaxation
+  x' = -R(x) of the saddle equations as written: a root comes first when every eigenvalue of -dR/dx has a negative
+  real part (for a rate fixed point n = F(n), eig(dF/dn) < 1). This fixes a regression of the one-solver change:
+  the two-population kernel model of `test_frontend_function_kernel_ft.py` was refused with `G2_UNSTABLE_SADDLE`
+  (a propagator pole at -0.30i).
+- **Newton refinement**: the correction is solved on the Jacobian scaled by powers of two (rows and columns to unit
+  maxima). With spike rates ~1e8 next to voltages ~1, the plain least-squares cutoff dropped the small directions.
+  The saddle was then right to only 1e-10 .. 2e-9, and two symmetric populations came out different by up to 1e-12.
+  It is now right to round-off (1.8e-16).
+
+Numbers that move: the saddle's last digits, and therefore the cumulants at round-off level times the problem's
+conditioning. A model whose roots were previously reached from the largest-parameter box may find more roots: they
+are listed in `mf_all_roots`, and the selected root comes from the stable-first order. Zoo A/B (23 runnable public
+entries, `use_cache=False`, base main a46ddcf): 12 bit-identical; `dendritic_quad_soma_sigmoid` 6.3e-16,
+`linear_hawkes` 2.2e-16, `linear_delta_spikes` 2.1e-16, `spike_reset` k=1 3.7e-16 relative. `spike_reset` k=2 moves
+by 9.0e-14 at one loop: its saddle moves by 1-2 ulp, and a 40-digit solve puts both main's and this saddle within
+2e-16 of the exact root, so this is round-off amplified about 400x by that diagram, not an error in either. Analyzer
+codes are identical, and the same roots are selected.
+
+### Spatial `C_tau_x_by_ell` is per-order increments; stage and audit labels out of library text (final consistency pass)
+
+- **`result['C_tau_x_by_ell']` of a spatial k = 2 run is now the per-loop-order INCREMENTS** (ell = 0 the tree, ell >= 1
+  the ell-loop contribution), like the temporal `C_tau_by_ell` and the spatial `total_C_by_ell`, so
+  `sum(C_tau_x_by_ell.values()) == C_tau_x`. #70 had made it an alias of the CUMULATIVE `C_tau_x_by_order`, so summing
+  it double-counted the tree (the one-loop Allen-Cahn 1-d term read 0.4625 instead of the exact -0.0375).
+  `C_tau_x_by_order` is unchanged (cumulative: tree, tree + 1-loop, ...). Both are documented in the
+  `compute_cumulants` return docs.
+- Library comments and messages no longer carry internal stage or audit labels (`audit W7`, `W8p S4`, `ACC-61`,
+  `S3:`, `stage S4`, ...); the sentences keep their content, and the retired-switch notes no longer end in
+  "(audit W7)". `tests/test_audit_w9_docs.py` now also fails on these patterns and on placeholder tokens in
+  `changelog.d/` fragments (a leftover placeholder in the W7 environment-switch fragment is fixed).
+
+### Fixed: non-local noise kernels with slow tails (silent-wrong since the kernel-derived τ box), quadrature error in G6, a budget for the quadrature fallback
+
+**Numbers move** for non-local noise sources (`declare_cgf_term(..., markovianize=False)`) whose kernel decays slowly
+(a power-law tail). The τ box read off the kernel (wave 3c) reaches ~1e4 for `1/(1+τ^4)` and ~1e8 for `1/(1+τ^2)`,
+while the kernel's peak is O(1) wide. The hardened quadrature had no breakpoint near the peak, so it sampled past
+it. With equal external times the only breakpoint is 0, and the peak sat at the end of two panels as wide as the
+box; QUADPACK's nearest node lies 0.0022 panel widths from an end, so it returned 0 with error 0, accepted. The
+status stayed 'ok'. Tree of `x' = -x + η`, `D = 1/2`, before → after (exact: mpmath convolution):
+
+| kernel | τ | before | after = exact |
+|---|---|---|---|
+| `1/(1+τ^4)` | 0 / 0.7 / 3 | 0.6304769 / 0.3593010 / 0.0786357 | 0.6304778 / 0.5398611 / 0.0814718 |
+| `1/(1+τ^2)` | 0 / 0.7 | 0.0 / 0.326 | 0.6214 / 0.542 |
+| `(1+τ^2)^(-3/4)` | 0 | 0.0 | 0.6792 |
+| `1/(1+(τ/40)^2)` | 0 | 0.0 | 0.9988 |
+| `(1+τ^2)^(-1/2)` | 0 | 0.0 | finite (the kernel's integral diverges, C does not: the line decays) |
+
+After: ≤ 1.8e-13 relative against mpmath at τ = 0, 0.7, 3, 10, and for a time-rescaled twin (S = 100).
+
+- **The fix.** When a source's box is more than 64 core widths (`_noise_kernel_scales`: the |τ| where the kernel
+  falls to half its peak), its τ variable gets the breakpoints ±core·16·4^j out to the box (`_noise_kernel_ladder`).
+  Kernels that decay fast (`exp(-|τ|)`, `exp(-τ^2)`) get none, so they integrate exactly as before.
+- **G6.** The hardened fallback's QUADPACK error estimates now enter the accuracy estimate (counter
+  `nquad_hardened_err_abs_sum`): each level's own estimate plus its inner levels' estimates, integrated over its
+  nodes. This share is judged against 1e-8 (the fallback's own contract) unless `question.accuracy` is declared;
+  `G6_ACCURACY_LOW` names it when it exceeds that. Before, quadrature regions were not in the estimate at all.
+- **A budget.** A hardened region that needs more than `NQUAD_EVAL_BUDGET = 20,000,000` integrand evaluations
+  raises `PhaseJQuadratureBudgetError` (a `DaedalusError`) that names the region and the options; `None` removes the
+  limit. Before, the one-loop colored-noise OU (exp, gaussian and power-law kernels alike) ran for more than 30 minutes
+  (exp: over 40, killed), with QUADPACK non-convergence. Now it is refused after about 3 minutes. The counter `nquad_hardened_evals_max` records
+  the largest region.
+
+Not refused: a bounded kernel whose integral diverges (`(1+τ^2)^(-1/2)`) gives a finite, correct C wherever the
+lines decay. A diverging zero-frequency noise power only shows where nothing filters it.
+
+Zoo A/B (17 public entries that run, `use_cache=False`, base main a46ddcf): all bit-identical, analyzer codes
+unchanged; five more refuse identically on both sides. No zoo entry has a slow-tailed non-Markov noise kernel.
+Full suite: 0 failures.
+
+Tests: `tests/test_noise_kernel_box_quadrature.py` (eight of its first ten cases fail on the code before; exp and gaussian
+pass on both; plus the budget refusal).
+
+### Lazy k >= 3 points stay inside the run's memory budget (final check after audit wave W8)
+
+- For k >= 3, `compute_cumulants` returns callables and the Phase J integrals run when they are called:
+  `r['total_C_by_ell'][ell](t1, t2, t3)`. Those calls ran outside every memory scope, with no growth check and with
+  each plan checked only on its own. One point of a cubic+quartic 1-D model at k=3, max_ell=3
+  (`compute_cumulants` returned at 3.4 GB) then grew past 9.5 GB under `PHASE_J_MEM_BUDGET_GB=8` with no refusal.
+  k=4, max_ell=2 did the same, reaching 12 GB.
+- The returned `total_C` and `total_C_by_ell[ell]` callables now resume the run's own scope on every call: the
+  footprint baseline taken when the run started, the run's single budget reading, and a running Phase J memory
+  scope for the plans and states they build. A growth check runs before each state-space subset evaluation.
+- A point that grows the process past the budget is refused with `PhaseJResourceError`, and the message names the
+  point and the run, e.g. `total_C_by_ell[3](0, 0.3, 1.1) of <model> k=3 max_ell=3`.
+- The k=3 max_ell=3 case is now refused at 8.00 GB of growth (8.32 GB peak footprint). The wrapped callables give
+  the same values (the wrapped function stays at `.__wrapped__`); without a budget (`off`) they are not wrapped.
+- No public number moves.
+
+### Public text points at things that exist; no internal ticket numbers in library comments (audit wave W9, part 3)
+
+Text only: no code path, number or API changes.
+
+- **Dangling references fixed (CON-05).** About 25 docs and code sites cited design documents, spike scripts and
+  example notebooks that are not in the repository; they now say "the internal design notes (not distributed)" (or
+  point at `CHANGELOG.md`). The design docs under `docs/` use the current package names (`engine/`, `api/`,
+  `ModelBuilder`, `tests/oracles/symbolic.py`, retired modules marked as retired) instead of `msrjd/`, `pipeline/` and
+  `TheoryBuilder`. Docstrings that described behaviour the code no longer has are corrected: the time-domain
+  `pipeline` module no longer says loops are skipped, and `SymbolicCumulant.callable` no longer promises Horner forms.
+  Simulator docstrings no longer name git-ignored local model files.
+- **Internal ticket numbers removed from comments and docstrings (CON-08).** About 125 "item N" / "bug N" references
+  in `api/`, `engine/`, `daedalus.py` and `models/` are gone (the sentence keeps its content). `CHANGELOG.md` is left
+  as written (fragments are collated at release).
+- `tests/test_audit_w9_docs.py` fails when a tracked file cites a missing `docs/` file or old package name, or when a
+  library comment gets a ticket number again.
+
+### Spawned Sage-free Phase J workers and per-worker memory caps on every pool (W8p S2 + S4)
+
+- **Spawned workers** (`engine.spawn_pool`, `engine._spawn_worker`) are fresh interpreters started with
+  `subprocess`. Nothing of the parent is inherited, the user's `__main__` is not re-imported, and they never import
+  Sage: about 0.4 s and 40 MB each.
+  - They evaluate Phase J diagrams from the numeric state the parent already built (`statespace.diagram_payload`;
+    shared model and entry ops travel once per worker). The values are the same bytes as the parent's.
+  - Used automatically where fork is not available (macOS scripts, Windows), when a timing sample predicts at least
+    `pipeline.SPAWN_MIN_SECONDS` = 3 s of work. Inside a Jupyter kernel they are opt-in (`start_method='spawn'` or
+    `DAEDALUS_SPAWN_IN_KERNEL=1`) until the manual notebook checklist in `docs/parallel.md` has passed.
+  - Default 4 workers (`n_workers` overrides). Workers run with `OPENBLAS_NUM_THREADS` (and OMP/MKL/VECLIB) = 1.
+  - A diagram a worker refuses, or one held by a worker that died, is evaluated in the parent, with its pole-route
+    fallback.
+- **The Sage-free evaluation core:** `time_domain._light` now holds the runtime counters, the Θ(0) / tie rule for
+  constant rows and the Wick-permutation sum (`diagram_sum`). `final_integral` re-exports every name (same
+  objects). `integrate_diagram`'s `contribution` and a spawned worker run the same `diagram_sum` and
+  `statespace._subset_value`.
+- **Memory caps on every pool** (`engine.worker_budget`):
+  - Each pool sizes itself from what the run's budget has left after the run's growth so far (W8's
+    `run_growth_scope`): fewer workers, then serial.
+  - A watcher polls each worker's own footprint (macOS `phys_footprint`; Linux private pages). A spawned worker over
+    its share is killed and its diagrams are redone in the parent. A fork pool over its share (Phase J, type
+    assignment) is stopped and the stage runs serially. The streamed enumeration stops with
+    `PhaseJResourceError`.
+  - Counters: `parallel_workers_capped_by_budget`, `parallel_workers_over_share`, `parallel_spawn_batches`,
+    `parallel_spawn_diagrams_here`.
+- `engine.fork_safety.fork_unsafe` is also True where the platform has no fork (Windows).
+- New doc: `docs/parallel.md` (methods, knobs, memory, the notebook checklist).
+- Numbers: no public number moves (parallel = serial bytes; the serial path is unchanged).
+
+### One worker knob: `n_workers` reaches the streamed prediagram enumeration (W8p S3)
+
+- `compute_cumulants(parallel=True, n_workers=n)`, and so `dd.Config.n_workers` and the YAML `policy.n_workers`, now
+  also set the process count of a streamed prediagram enumeration: a cache miss on an unshipped cell
+  (`prediagram_cache.load_prediagrams(..., n_procs=)`, `api._diagrams.enumeration_procs`). Before, only the
+  environment variable `DAEDALUS_PREDIAGRAM_PROCS` reached it.
+- With `n_workers` unset the enumeration stays in one process, as before; a streamed cell is usually small.
+- `DAEDALUS_PREDIAGRAM_PROCS` still overrides when set (kept for scripts; prefer `n_workers`).
+- macOS never forks, so there the enumeration is serial whatever the count.
+- The certificate set, and so every result, does not depend on the worker count.
+
+### Parallel Phase J batches: diagram-only partitioning, thread fan-out on every platform (W8p S1)
+
+- `total_C_batch` / `eval_per_diagram_batch` (and so `compute_cumulants(parallel=True)`, the default) now
+  partition the batch by diagram only. A worker evaluates whole diagrams on the whole tau grid, and the parent
+  sums each point's diagram values in diagram order. The result is the same bytes as `parallel=False` for any
+  worker count and method.
+  - Before, on Linux, a fork worker evaluated whole tau points without the state-space grid prefetch. That
+    differed from the serial batch by rounding (state-space engine).
+  - On macOS (S0) the batch was serial.
+- **Threads on every platform, notebooks included.** A diagram goes to a worker thread when its largest
+  stationary-state block has at least `pipeline.THREAD_BLOCK_MIN` = 256 entries; that work releases the GIL. The
+  main thread evaluates the small diagrams meanwhile; on threads they are dispatch-bound and slower.
+  - Measured on quadratic_hawkes_alpha k=2 ell=1 (130 diagrams, warm): 2.7-3.0x on the large-block diagrams at
+    4 threads.
+  - Measured on dendritic_quad_soma_sigmoid (5,212 diagrams, blocks <= 81): no pool starts; threads there would
+    run at 0.75-0.86x.
+  - Up to `pipeline.DEFAULT_THREADS` = 8 threads; `n_workers` overrides.
+- **Fork (Linux only)** takes batches with at least `max(4, 2 n_workers)` diagrams. Its workers now return their
+  `_RUNTIME_COUNTERS` deltas, so a run's counters (analyzer G6) stay complete.
+- `start_method`: `None` (new default, automatic), `'threads'` or `'fork'`. An explicit `'fork'` on macOS warns
+  once and uses the safe method. `'spawn'` raises `ValueError` until spawn workers land.
+- `final_integral._RUNTIME_COUNTERS` is a dict subclass. In a worker thread (`final_integral.counter_delta`)
+  increments go to a thread-local overlay that the parent merges (`merge_counter_delta`: sums; `*_max` keys take
+  the maximum). So no increment is lost to a race.
+- Inside a switch-on scope (per thread) the batch stays serial. `DAEDALUS_PARALLEL=0` keeps every batch serial.
+- Numbers: no public number moves. Serial is unchanged, and parallel is now bit-identical to it.
+
+### One option surface, one grid rule, one exception base, result-schema docs, truncation in the accuracy estimate (audit wave W9, part 2)
+
+Zoo numbers are bit-identical. What moves: the G6 accuracy estimate `R` of a run whose propagator was balanced-
+truncated (by at most the truncation bound, <= 1e-12 at the default tolerance), and the grid rule of
+`compute_cumulants` (below).
+
+- **`dd.Config` carries the numeric options of `compute_cumulants` (CON-02).** New fields `taylor_order`, `use_cache`,
+  `accuracy`, `backend`, `discard` (None = `compute_cumulants`' default; validated at construction) are forwarded by
+  `dd.run`. The YAML config reads them through `dd.Config` instead of a monkey-patched `compute_cumulants`
+  (`question.accuracy`, `policy.backend`, `policy.discard` are new keys; `taylor_order` and `use_cache` already
+  existed). `dd.config_options()` now lists `delay`, the new options and the alias spellings (`fundamental`,
+  `spatial_grid`). (`dd.run` still takes its default tau grid from the model's `METADATA`, tau_max 10, while
+  `compute_cumulants` defaults to tau_max 50: documented, not changed.)
+- **One grid rule everywhere (decision B4).** `api._grids.resolve_grid` is shared by `compute_cumulants`, `dd.Config` and
+  the YAML config: an `(lo, hi, n)` TUPLE is a `linspace` range, a list or array is literal points, and a 3-element
+  LIST whose last entry is an integer count >= 2 (`[-5, 5, 51]`, also `[0.0, 1.0, 4.0]`) is refused with a message that
+  names both spellings. `compute_cumulants` used to refuse the tuple and accept `[0.0, 0.5, 2.0]` as three literal
+  points; pass `np.array([0.0, 0.5, 2.0])` for those.
+- **Unbuilt models are accepted everywhere (CON-07).** `compute_cumulants`, `dd.describe_model` and
+  `dd.symbolic_cumulant` build an `api.sde.SDE` / builder themselves, as `dd.run` does (`AttributeError: 'SDE' object
+  has no attribute 'get'` before). The spatial k = 2 result gains `status` and `C_tau_x_by_ell` (the temporal schema's
+  names; `C_tau_x_by_order` stays), and the `compute_cumulants` return docs list the spatial k = 2 keys and say that
+  the k = 1 `C_tau` is the mean shift, not the mean.
+- **Balanced truncation reaches the accuracy estimate and the reference guard (CON-09).** The relative H-infinity bound
+  of a truncated propagator entry or dressed line (`result['phase_j_engine']['realization_check']['truncation']`) is
+  added to `R` (G6) and named in `G6_ACCURACY`; a delayed OU at tolerance 1e-3 now reports R = 4.6e-4 for a measured
+  shift of 1.9e-4 (it reported 1e-14). `symbolic_cumulant(result=...)` refuses a result whose own record shows
+  truncated entries or dressed lines (`truncated_reference`); before, the guard re-realized the model and missed the
+  dressed lines.
+- **`DaedalusError`, the common base of the package's own exceptions (CON-04).** `engine.errors.DaedalusError`
+  (also `api.DaedalusError`, `dd.DaedalusError`) is now a base of every exception class `api/` and `engine/` define
+  (31 classes: `SDEError`, `NoiseError`, `ConfigError`, `SymbolicOutError`, `PhaseJResourceError`,
+  `SpatialUVDivergenceError`, ...). Each keeps the builtin it always was (`ValueError`, `RuntimeError`,
+  `NotImplementedError`, `MemoryError`, ...), so every existing `except` clause still catches it; a test fails when
+  a new public exception class forgets the base. Builtins raised directly for a bad argument are unchanged. Two
+  vague messages are fixed: a population sum in a drift no longer reads "not supported inside a noise parameter",
+  and "Call expand() first." names what has to run.
+- **Two classes called `Kernel` (CON-06).** `api.symbolic_out.Kernel` (the pairing kernel `L(s)` of the C2 output) is
+  now `api.symbolic_out.PairingKernel` (`dd.PairingKernel`); `Kernel` stays as an alias of the same class, so
+  `dd.Kernel`, `so.Kernel.exponential(...)` and `isinstance` checks keep working (`api.delay.Kernel` is the delay
+  kernel builder and is untouched).
+- **`combinatorial_factor` refuses a fractional symmetry factor (CON-10).** A Wick numerator not divisible by the
+  automorphism order was floored silently; it now raises `RuntimeError` like `external_wick_compensation` (the case
+  never occurs on the zoo; the check was dead defensive code).
+- **The Taylor norm estimate is reproducible (found by the discard bit-identity test on Linux CI).** Since the cheaper
+  norm bounds (audit SPD-03), `d_2 = ||A^2||_1^(1/2)` of a generator with more than 300 states came from scipy
+  `onenormest`, which draws its start vectors from numpy's UNSEEDED global generator: two identical runs picked
+  different Taylor parameters (estimates differing by ~10 %) and differed in the last bit, so
+  `test_discard_is_bit_identical_and_releases` failed on about half of the Linux processes (current main included).
+  `d_2` is now exact up to 2000 states (`statespace._EXACT_NORM_N`; the dense generator is already held, n^3 flops) and
+  both remaining `onenormest` calls (beyond that size, and the matrix-free operator) run with a fixed seed and restore
+  the caller's random state. Values of models with 301-2000 states move in the last digits against 3776472 (the
+  estimate was random there).
+
+### Memory guards refuse before the allocation: prediagram records, real growth, forked workers, ME forms, simulators (audit wave W8, part 2)
+
+On an 8 GB machine a run must end in a clean refusal (`PhaseJResourceError`, a `MemoryError`), never a swap storm.
+Each item below was reproduced at main first (MEM-08: verified, not fixed).
+
+- **MEM-01, prediagram records.** `load_prediagrams` rebuilds ~11.2 kB of Sage graphs per class. It now refuses a
+  cell whose records exceed the budget (`PHASE_J_MEM_BUDGET_GB`, default `default_mem_budget`) before reading or
+  computing anything. The manifests' count is exact; an extrapolated count is refused only beyond twice the
+  budget; the cert count is checked again once in hand.
+  - Before, the shipped cells (2,4) and (5,2) (12.9 / 10.3 GB of records) loaded under any budget: 12 GB in 35 s
+    under a 4 GB budget.
+  - **Default change: k=2 ell=4 and k=5 ell=2 are refused at the default budget (6 GB at most)**; raise
+    `PHASE_J_MEM_BUDGET_GB` to run them.
+  - A cold k=4 ell=3 (81 GB of records) is refused in 0 s; it used to enumerate for 8.7 min first.
+- **MEM-11 / MEM-02, real growth.** The charges cover plans and stationary states only; typing, setup objects, Sage
+  expressions and caches grew runs by 0.1-1.7 GB uncharged on the zoo, and 3-30 GB on stress cases.
+  - `compute_cumulants` now holds a `run_growth_scope`: the process footprint (`phys_footprint` on macOS) at the
+    start of the run, and the run's single budget reading, which the pre-pass and the running scope now share.
+  - `growth_guard` refuses once the footprint has grown by more than the budget. It is checked at every plan
+    charge, before every diagram's Phase J integration, and every 64 prediagrams of type assignment (one
+    `proc_pid_rusage` call).
+  - The k=3 one-loop case (369,741 typed diagrams) grew past 10 GB with no refusal; it is now stopped at 4.00 GB
+    growth under a 4 GB budget (diagram #25,235).
+- **Item 57 Q4, forked workers.** On Linux each forked Phase J worker builds its own states and charged them to its
+  own copy of the total. Each worker now gets an equal share of the budget's remainder (macOS never forks).
+- **MEM-05, the pre-pass.** The cheap branch of the state-space pre-pass counted stateless delta lines as subset
+  choices (2^k over-estimate since #38); it now counts only the subsets built. Synthetic layout cheap/enumerated
+  4.01 -> 1.00; still an upper bound end to end.
+- **MEM-06, all-zero edges.** An edge whose residues are all exactly 0 gives the empty plan (no tuples), as an edge
+  without modes does; the full product of exact zeros was built and charged before.
+- **MEM-07, chain maps.** The dense map between two moving segments of a C0 chain output is refused before
+  allocation when over the budget (it was uncharged above 2,000 states: 6.4 GB at D = 2e4).
+- **MEM-03, ME form caches.** The dense forms cached on matrix-exponential blocks may hold at most half the budget
+  in all; they are released when their block is collected, and rebuilt on demand beyond the cap. One frequency of
+  `spectrum_smooth` on a 3-field one-loop result went 1.2 -> 6.3 GB under a 4 GB budget; peak now 3.1 GB, with
+  the next frequency 0.6 -> 4.9 s.
+- **MEM-09.** `SideME.triple()` refuses a dense block-diagonal triple over the budget before forming it (6.4 GB at
+  `MAX_DENSE_TOTAL`). The segment-decomposition cache is bounded in bytes (half the budget), not only by count.
+- **MEM-13 / MEM-10, simulators.**
+  - `api.pp_simulate.simulate(..., max_bytes=None)` refuses an output over `max_bytes` (default: the guards'
+    default budget) before allocating it. T=1e4, dt=1e-3, 100 paths is 8 GB.
+  - `simulate_coupled_rd_1d(..., max_bytes=None)` checks its snapshot buffer the same way.
+  - The 2-D equal-time estimators (`structure_factor_2d`, `radial_correlator_2d`) transform 64 snapshots at a
+    time; they had transformed all at once, 2-3x the snapshots' own memory. Values agree to 1e-15 relative
+    (summation order).
+- **RED-11, the cache.** A compressed shipped cell is copied to the local cache as it is: 2.3 MB for (2,4), where
+  re-pickling it uncompressed wrote 38 MB into every working directory.
+- **MEM-08, verified only.** The chain memo tables are empty on the default state-space route after a run (pole
+  route: bounded at 200k entries). `_SolveData` and `SymbolicCumulant._ctx` were left as they are.
+- **No public number moves.** Zoo bit-identical except base-scatter moves (dendritic_quad_soma_sigmoid 1.5e-16,
+  spike_reset k2 l1 grouped 3.4e-16). No zoo entry is refused.
+- Paper-session cases unchanged in value and peak footprint: ENSO-like k=3 one loop 1.08 GB; 2-neuron delayed
+  spike-only one loop 1.08 GB; two private delay models 0.44 / 0.58 GB.
+
+### Loud edge cases, TikZ labels, caches and simulators (audit wave W9, part 1)
+
+No computed number moves: every change below is a refusal, a message, a label, or a file-handling fix. The zoo is
+bit-identical.
+
+- **Prediagram cache writes are race-free and tolerate a read-only root (LOUD-03, LOUD-04).** Cache files are written
+  through a writer-private temp name (pid + random suffix) and renamed at the end, and the temp file is removed on
+  any failure, so two cold-cache runs of one cell no longer crash with `FileNotFoundError`. A shipped-cell hit that
+  cannot be copied into the local cache root (read-only mount, no permission) is now served from memory with a
+  warning instead of raising `PermissionError`; `build_cache` still raises, since writing is its job.
+- **TikZ export names edges and fields correctly (ACC-71, GEN-13).** Per-edge propagator labels and the
+  `style_by_field` line styles were looked up under a reconstructed `(u, v, copy)` key that never matched a real
+  typed diagram, so every edge read the bare `G`; they now use the diagram's own edge key (the old spelling is the
+  fallback for hand-built stand-ins). Field symbols are decoded by role (a response leg loses a trailing `t`, a
+  physical leg a leading `d`): a field called `input` was drawn as `inpu`/`dinpu`.
+- **`generate_report(result=...)` describes the result (LOUD-06).** The cover page reads `k`, `max_ell`, the
+  parameters, the external fields and the model name from `result['config']`; `parameters=` is no longer needed with
+  a reused result (it raised `AttributeError`), and a stale `max_ell=0` default no longer mislabels the cover.
+- **Symbolic output (ACC-72, LOUD-12).** `TreeCovariance.default_values()` no longer swallows a failed mean-field
+  solve into `{}`: it warns (`RuntimeWarning`, with the cause). A parameter raised to an exactly representable
+  float power (`D**0.5`) is the rational power `D**(1/2)` in the bridge (the scan and the conversion disagreed and
+  refused it with a message about omega); an inexact exponent gets a message about the exponent.
+- **Noise library (LOUD-10).** `FinitePMF` accepts float probabilities that sum to 1 up to 1e-12, like
+  `Hyperexponential`; `CGF('1/theta')` raises `NoiseError` ("not analytic at theta = 0") instead of a raw Sage
+  `ValueError`. (`PhaseType` with float entries at n >= 5 was checked and does not overflow; no change.)
+- **Simulators refuse what has no answer (LOUD-11).** The point-process simulator raises `PPSimulationError` naming
+  the field, the step and the runaway rate when a rate feedback diverges (the README's exponential-Hawkes example at
+  seed 0 died inside numpy with "lam value too large"); `mean_rate`, `cross_covariance`, the delay-SDE
+  `autocovariance`, `third_cumulant_x` and the coupled reaction-diffusion simulator need >= 2 independent
+  paths/snapshots/replicas for an error bar (they returned NaN); the 1-D and 2-D spectral simulators refuse
+  `mu <= 0` (NaN fields, or a negative default `dt`).
+- **Spatial raw moments refuse before the run (decision B3).** `dd.run(..., output='moment')` for a spatial k = 2
+  run that needs the means' loop corrections (`max_ell >= 2`, or `max_ell = 1` with a nonzero saddle) now raises
+  before the expensive loop run (a one-event tree-level k = 1 run reads the saddle for `max_ell = 1`).
+- The two-field OU test of the Phase J setup fast path uses an inline model instead of a git-ignored model file.
+
+### Cheaper Taylor norm bounds, lazy plotting imports (audit wave W8, part 3)
+
+- **SPD-03.** The state-space Taylor action's parameters (`_onenorm_powers`) now take `||A||_1` and `||A^2||_1`
+  exactly (an estimate above 300 states, as before) and bound `||A^p||` for p > 2 by
+  `min(||A||^p, ||A^2||^(p//2) ||A||^(p%2))`, a rigorous upper bound, which is what the Taylor fragment needs.
+  The seven further matrix powers or 1-norm estimates were about half of a state-space run.
+- **SPD-06.** matplotlib (`api.report`) and IPython (`engine.core.field_theory._show`) are imported when first
+  needed. `from api import compute_cumulants` no longer imports them (numba was already gone after audit W7):
+  3.84 -> 3.34 s (median of 5, vs main c1cff54), and ~0.1 GB less peak footprint per run.
+- **Timings** (base main f361730 and branch side by side):
+
+  | case | base | branch |
+  |---|---|---|
+  | 2-neuron exp spike Hawkes, k=2 one loop, warm | 40.9 s, 1.35 GB peak | 28.1 s, 1.10 GB peak |
+  | 2-neuron delayed-alpha spike-only, k=2 one loop | 612 s | 619 s (unchanged) |
+
+- **No public number moves.** Zoo bit-identical (quad_exp, quadratic_hawkes_alpha, spike_reset, ou_quartic k4 l2
+  checked again after the revert below), and the spike Hawkes C(tau) is bit-identical too.
+- **Tried and reverted:** a matmul `_mode` (SPD-05, ~6 %). Its rounding depends on the tensor shape, so the
+  evaluate-and-discard grid and the plain run were no longer bit-identical
+  (`test_discard_is_bit_identical_and_releases`).
+
+### Multi-field jump models and cold propagator builds in seconds: no Maxima zero tests on float or `I*omega` expressions (audit wave W8, part 1; SPD-04)
+
+- **The cost was never the Taylor expansion.** On small networks of binary (Glauber) units with polynomial rates
+  (2-4 units, jump action `xt Dt x - (exp(xt)-1)(1-x) r(I) - (exp(-xt)-1) x (1-r(I))`) the time went to Sage's
+  `bool(c)` zero tests. Sage's random-point test cannot certify an expression with a float or `I*omega`, so each
+  of these tests went to Maxima:
+  - the zero test of the whole expanded action (an ECL `BINDING-STACK overflow` at three units, one loop);
+  - the pivot tests of Sage's symbolic inverse of the kernel matrix (101 s for 3x3; the symbolic block then timed
+    out, ~183 s wasted, and the run went on numerically);
+  - the omega -> infinity limit of the inverse's entries (`numerator()` of a ~20 kB nested fraction, minutes per
+    entry);
+  - the source-coefficient tests of `classify_coefficient_factors` (once per typed diagram).
+- **`engine.core.field_theory._sr_nonzero`** keeps `bool`'s verdict and falls back to `bool` whenever it cannot
+  certify one, but certifies more cases without Maxima:
+  - interval proofs also run in complex intervals (entire functions and integer powers; `log`, `arctan` and
+    fractional powers go to `bool`);
+  - a float expression is certified when the proof survives perturbing every float by 1e-8 AND its value clears
+    2^-30 of the magnitude of its terms (an exactly nonzero value below double rounding, e.g. a complex
+    `(a+b)^2 - a^2 - 2ab - b^2`, is zero to `bool` and goes to it);
+  - verdicts are memoised on (GiNaC hash, `repr` digest, assumptions in force).
+
+  0 verdict mismatches against `bool` on 10,500 random float / complex / near-cancelling expressions.
+- `_sr_to_ring` no longer zero-tests the whole action. The ring monomials are independent, so the action is zero
+  exactly when every coefficient is, and each coefficient is tested.
+- **SPD-04: `api._propagator._sr_inverse` replaces `K_ft.inverse()`.** It runs Sage's own algorithm (augment,
+  classical in-place Gauss-Jordan of `Matrix_symbolic_dense`, last-pivot check) step for step, with the certified
+  test for its truth tests. The inverse is the same expressions (`repr`-identical to `K.inverse()` on every tested
+  matrix: the 3x3 above, symbolic 4x4 / 5x5 with assumption parameters and `I*omega`, pivot swaps), without
+  Maxima.
+  - Cold-cache propagator builds (same machine load, base -> now): quad_exp 135 s (the symbolic block timed out:
+    whether it completed depended on the machine's speed) -> 2.4 s, linear_hawkes 19.5 -> 0.5 s,
+    linear_delta_spikes 14.6 -> 0.7 s.
+  - Zoo cold-run walls: quad_exp 101.5 -> 6.7 s, quadratic_hawkes_alpha 153.8 -> 13.9 s.
+- The symbolic D_delta is taken only for inverse entries of up to 4,000 characters (the zoo's largest is ~800).
+  Larger ones are left to the exact tier of `compute_poles_and_residues`, which already filled D_delta whenever
+  the symbolic block ran out of time.
+- `classify_coefficient_factors` uses the same zero test, and memoises the product of the vertex coefficients
+  per ordered tuple of vertex types: same operands, same order, same expression.
+- Action text may contain numpy >= 2 scalar reprs (`f'{x!r}'` of an `np.float64` is `np.float64(0.25)`). They are
+  read as the number; they raised `NameError: np`.
+- **Timings, network of binary units, k = 1 mean, one process (before -> after):**
+  - numeric rates: n=2 tree 2.9 -> 1.6 s, one loop 3.9 -> 2.0 s, two loops 28.4 -> 3.2 s; n=3 tree 188 -> 3.7 s,
+    one loop ECL crash -> 10.5 s (0.44 GB peak footprint), two loops crash -> 786 s (7.7 GB); n=4 tree 30.8 s,
+    one loop 43.9 s (expand alone was 257 s);
+  - symbolic indexed coefficients: n=2 one loop 474.7 s / 5.26 GB -> 4.9 s (regression test), n=3 one loop
+    1698.6 s -> 116.9 s.
+- **No public number moves.** Every zoo entry is bit-identical up to base run-to-run scatter: dendritic 1.4e-16
+  also shows base-vs-base; spike_reset k2 l1 takes {0, 4.5e-16} with the same frequency on both sides.
+
+### One environment-switch parser, rollback switches retired, every state-space decline reason named (audit wave W7, part 2)
+
+- **Retired switches (RED-02; FutureWarning when set, value ignored).** Each of them restored code that is now
+  deleted (~2.6k lines in `final_integral.py`), most of it reproducing numbers known to be wrong:
+  `DAEDALUS_PHASE_J_LEGACY` (the pre-0.2.0 numbers are no longer reproducible; the frozen baselines in
+  `tests/fixtures/phase_j_legacy_baseline.{npz,json}` keep them), `DAEDALUS_PHASE_J_THETA0_CONST_ROW=legacy_clip`
+  (the Theta(0) = 1 polygon clip), `DAEDALUS_PHASE_J_STRUCTURAL_ZEROS=0`, `DAEDALUS_PHASE_J_NQUAD_HARDENED=0` (the
+  default-tolerance quadrature routines stay where the hardened fallback uses them), `DAEDALUS_PHASE_J_DBM=0`,
+  `DAEDALUS_PHASE_J_DD_KERNELS=0` (the boxed closed forms with +-600 overflow guards and the chain simplex),
+  `DAEDALUS_CHAIN_UPPERS_KERNEL`, `DAEDALUS_CHAIN_UPPERS_MEMO`, `DAEDALUS_PHASE_J_SEMIINF_CHAIN=0`,
+  `DAEDALUS_PHASE_J_UNBOUNDED_2D=box` (with `POLYGON_BBOX_CAP`), `DAEDALUS_PRUNE_ZERO_MODES`,
+  `DAEDALUS_POLE_CLUSTERS=0` (the deformation is always on), `DAEDALUS_PHASE_J_LEGACY_SETUP`,
+  `DAEDALUS_SETUP_ZERO_EXIT`, `DAEDALUS_SETUP_PROP_TD`, `DAEDALUS_SETUP_LAZY_SR`, `DAEDALUS_SETUP_AUT_MEMO`,
+  `DAEDALUS_SETUP_DELTA_SOLVE` (the speed levers: same numbers by construction), `DAEDALUS_SHOTNOISE_INTEGRATED=0`
+  (it silently dropped shot-noise subsets), `DAEDALUS_EXPAND_LEGACY` (its single `taylor()` dropped degree-3 terms),
+  `DAEDALUS_EDGE_GENERATOR`, `DAEDALUS_ORIENTATION_CHECKER`, `DAEDALUS_DELTA_ORBIT_DEDUP` (the alternative
+  enumeration generators stay as test references, selectable by module attribute only). The module attributes the
+  retired switches set (`THETA0_CONST_ROW_MODE`, `STRUCTURAL_ZEROS`, `NQUAD_HARDENED`, `USE_DBM_FALLBACK`,
+  `USE_PHASE_J_DD_KERNELS`, `SEMIINF_CHAIN`, `UNBOUNDED_2D`, `PRUNE_ZERO_MODES`, `USE_CHAIN_UPPERS_MEMO`,
+  `CHAIN_UPPERS_KERNEL`, `USE_SETUP_*`, `USE_SHOTNOISE_INTEGRATED`, `symmetry.USE_AUT_MEMO`) are gone, and so are
+  their entries in the saved `phase_j_flags` stamp. Old result files stamped `theta0_legacy_clip` still load (with
+  their warning). Older CHANGELOG entries that say a retired switch "reproduces" or "restores" something describe
+  0.2.1 and earlier. A retired switch set after import warns at the next Phase J pass. The pole engine (`DAEDALUS_PHASE_J_ENGINE=poles`) stays fully supported; its default routes
+  are unchanged: the zoo is bit-identical on both engines (`DAEDALUS_PHASE_J_ENGINE` default and `poles`).
+- **One parser for every switch (RED-05).** New `engine._env` (on/off words `1 true yes on` / `0 false no off`,
+  choices, integers, numbers, memory budgets); garbage raises `ValueError` naming the variable instead of meaning
+  "on" at some sites and "off" at others. `DAEDALUS_PHASE_J_ENGINE` has one reader (four of five accepted a typo as
+  the default). The two memory budgets share one meaning: a positive number of GB, or `off` / `none` / `inf` /
+  `unlimited` for no limit; `0` and negative values now raise (they meant "no limit" for `PHASE_J_MEM_BUDGET_GB`
+  and "refuse every loop" for `SPATIAL_MEM_BUDGET_GB`, where `off` raised), and an empty value is the default (it
+  meant "no limit" for the Phase J budget); `SPATIAL_MEM_BUDGET_GB=0` now raises `ValueError` (it raised
+  `SpatialPropagatorError` for every loop) and `off` works. Validated now (an unknown word raises instead of meaning
+  "on" or "off"): `DAEDALUS_PHASE_J_SS_FALLBACK` (checked at the start of `compute_cumulants`, not at the first late
+  refusal), `DAEDALUS_PREFLIGHT`, `DAEDALUS_DELAY_EXACT_TREE` and `DAEDALUS_FASTENUM` (only `0` switched them off;
+  now `off` / `false` / `no` do too), `DAEDALUS_CERT_BACKEND` (`fast` / `sage`, any case; `nauty` silently meant
+  `sage`), `DAEDALUS_PREDIAGRAM_PROCS` (an integer >= 1: `0` and negatives were clamped to 1, now raise; empty = 1),
+  `DAEDALUS_PREDIAGRAM_FORMAT` (empty = `auto`), `DAEDALUS_PHASE_J_DRESS_KERNELS`, `DAEDALUS_PHASE_J_DBM_MP`,
+  `DAEDALUS_PHASE_J_VALIDATE_DELTA`, `DAEDALUS_PHASE_J_ON_DIVERGENCE`, `DAEDALUS_TAU0`. The spatial resolution knobs
+  (`SPATIAL_GRID_NT`/`NS`, `SPATIAL_Q_CUT`, `SPATIAL_N_Q`, `SPATIAL_MC_N`, `SPATIAL_INTEGRATOR`,
+  `SPATIAL_FORCE_NUMERICAL_FT`, `SPATIAL_EQTIME`, `SPATIAL_SEGMENT_NODES`) keep their own readers (unchanged here).
+- **Every state-space decline reason is named (RED-01, stage 1).** `statespace.DECLINE_REASONS` /
+  `DECLINE_PREFIXES` list every reason the route gives for leaving a model, diagram or subset to the pole engine, or
+  for refusing an evaluation at call time; `tests/test_ss_decline_reasons.py` fails when the code produces a reason
+  that is not named (or names one it no longer produces).
+- **Repeated-rate conductance kernels on the pole engine say where to go (LOUD-05).** With
+  `DAEDALUS_PHASE_J_ENGINE=poles` an alpha (Erlang-2) conductance kernel at one loop stays `status='incomplete'`
+  (the pole engine needs separated rates); the failure reason now names the default state-space engine, which
+  computes it exactly (equal to the Markov-embedded twin to 1e-10, new test).
+
+### Grouped Phase J retired, test-only references moved out of the library, dead code removed (audit wave W7, part 1)
+
+- **Grouped Phase J is retired (RED-03, ACC-70).** `compute_cumulants(..., use_grouped_phase_j=True)` now emits a
+  `FutureWarning` and runs the per-diagram integrator, which gave the same numbers (the grouped path was inert on the
+  default state-space engine and, on the pole engine, agreed with the per-diagram path to <= 3.8e-13 while being
+  slower). `api/_grouped_phase_j.py` and `engine/integration/time_domain/grouped_integral.py` (~2.1k lines) are
+  deleted, with the routing backend `phase_j_grouped` (requesting it by name now raises "not registered") and
+  `RouteRequest.grouped`. `result['config']['use_grouped_phase_j']` is always `False`; the saved `phase_j_flags`
+  stamp no longer lists `USE_GROUPED_ANALYTIC_MODESUM` / `use_grouped_phase_j` (old files still load).
+  A run that passed `use_grouped_phase_j=True` now gets the per-diagram numbers: zoo `spike_reset` k2 l1 moves by
+  2.5e-14 relative on the pole engine and 1.4e-15 on the default engine (the grouped path's own rounding). Every
+  other zoo entry is bit-identical on both engines (`DAEDALUS_PHASE_J_ENGINE` default and `poles`).
+- **Test-only references are out of the library (RED-04).** No production module imported them:
+  `engine.integration.symbolic` (frequency-domain Phase H), `engine.integration.spatial.{loop_dyson,
+  generic_evaluator, loop_parametric, spatial_reduce, temporal_integrate}` and `engine.enumeration.orderly` now live
+  in `tests/oracles/` (their tests use them there); `engine.enumeration.degree_scan`, `engine.core.serialize` (and
+  their own tests) and the empty stubs `engine.core.propagator`, `engine.integration.numerical`, `engine.ui` are
+  deleted. The routing table no longer lists `phase_h_symbolic` (it had no runner).
+- **The frequency-domain reference refuses an undecidable pole (ACC-68).** `tests/oracles/symbolic.py` dropped a pole
+  whose half-plane Sage could not decide (a parameter without an assumption) and turned a failed residue into 0, so
+  the tree of `1/(i w + b)` returned 0 with status 'ok'; it now raises `PoleSearchError`.
+- **`compute_correction_td(kernel_groups=...)` is retired (ACC-67).** The legacy input integrated every diagram of a
+  group with the group's summed prefactor (two copies of one diagram gave four times its value); it now raises
+  `TypeError` -- pass `typed_diagrams=` and `prefactors=`.
+- **`eval_delta_contributions_on_tau_grid` / `_on_2d_grid` are retired (ACC-66).** They put off-grid spikes in the
+  edge bin, gave ties to one side, swallowed coefficient errors, and with their defaults returned an all-zero k = 3
+  heatmap; `compute_cumulants` never used them. The user-facing delta accessor is `api.cumulant` (`dd.cumulant`).
+- **`G_t_entry` uses the recorded time variable (LOUD-09).** With symbolic rates whose names sort before the time
+  variable it substituted a rate (`e^{-a t}` at `t -> s` gave `e^{-s t}`); it now reads `'t_var'` from
+  `build_G_t_matrix`'s output and guesses only for a bare matrix. No production number moves (the production calls
+  substitute numeric parameters first).
+- **Dead code and duplicates (RED-06, RED-07).** 18 never-called functions and 10 unused attributes, imports and parameters deleted
+  (e.g. `_vertex_combinatorial_factor`, three orphaned layout helpers, `inverse_fourier_transform`, `me_ray`,
+  `_complex_quad`, `Preflight.mean_field_failed`); one copy each of the byte-identical `_ensure_warning_shown` (now
+  `engine._warn_helpers`), `_iter_multi_indices` and `_opposite_rows_empty`.
+
+### Slow tests green again (W5 follow-up)
+
+Tests only; no library code changed and no public number moved. The first scheduled run of
+`.github/workflows/slow-tests.yml` failed 13 tests; each one was traced to a merged change:
+
+- **Legacy-baseline entries whose values moved for a documented reason are refrozen** in
+  `tests/fixtures/phase_j_legacy_baseline_refrozen_w5s.npz` (the original baseline is never rewritten). Bisected per
+  commit: #44 (spatial loops at tau != 0 split the chamber time grid at the kinks) moved `spatial-allen_cahn_1d-l2` by
+  <= 1.05e-3, `spatial-reaction_diffusion_conserved_1d-l1` by 3.4e-5 and `spatial-coupled_rd_2species_1d-l1` by
+  1.4e-3 relative, at tau = 0.5 only (tau = 0 rows bit-identical); #58 (radial-simplex equal-time rule,
+  derivative-vertex kink segments) then moved the Allen-Cahn tau = 0 rows by <= 2.2e-6 and the conserved model by
+  <= 4.5e-4 (tau = 0) and 1.7e-5 (tau = 0.5). `spatial-reaction_diffusion_2d-l1` now refuses by design (#44: a
+  UV-divergent tadpole at d = 2) and the test expects the `SpatialUVDivergenceError`. The two colored-noise entries'
+  model fingerprint changed in #50 (CGF row semantics); their values are unchanged and the test accepts the new
+  fingerprint.
+- **Two k = 3 spatial tests fit a CI runner's memory budget**: since the kink-split time grid (#44) they needed
+  ~11 GB per chamber. `test_k3_spectral_uniform_mass_identity` runs at n_t = 4 (both routes share the time rule;
+  residual 4.8e-7 against its 5e-4 bound); `test_k3_coupled_cross_complex_modes` runs its one loop at n_t = 5,
+  n_s = 6 (2.7 GB; it checks realness, exact at any grid, and a loose size bound).
+- **`test_delayed_alpha_network_voltage_form_bit_identical_to_builder` expects `status='target_missed'`** on both
+  forms: the automatic Pade order stops at n_max = 16 with an estimated 1.4e-5 against the 1e-8 target, which #50 marks
+  as a missed target (it used to read 'ok'); the two forms still agree bit for bit, status and order included.
+- **The two unequal-D Dyson loop tests are `bigmem`** (`test_unequal_D_loops_order3_runs`,
+  `test_unequal_D_loop_dressing_ladder`): the coupled one loop at dressing order 2 / 3 needs 6.4 / 10.8 GB per chamber
+  at the default grids; before the memory guard (#44) the same tests reached > 18.9 GB, so they never fitted a standard
+  runner. (Their NaN in the x-space tree is a separate fix, fix/dyson-nan.)
+- **Moves from #59 (W6) documented there**: the two-population spike-reset captures of
+  `tests/test_phase_j_subset_hook.py` are refrozen (the saddle solved to round-off moved them by <= 2.9e-11 relative;
+  #59 lists spike_reset k2 l1 <= 9.0e-11), and the `linear_hawkes` baseline entry accepts its new model fingerprint
+  (#59 GEN-01: an explicit population; values moved 2.2e-16). `ou_quartic_two_dim_color_corr-k2-l1` is compared at
+  1e-12 instead of 1e-13: its ell1 differs from the macOS baseline by 4.0e-13 on CI's stack (ubuntu / openblas) and
+  has not moved at any commit since the baseline.
+
+### Fixed: the x-space Dyson tree returned NaN for a negative eigenvalue gap (#55 regression)
+
+`engine.integration.spatial.dyson_dressing.dressed_tree_C_x` (the exact unequal-D tree of #55) and `hcal_n` formed
+each term as `exp(-m0 t) * Phi_n(t; nu)`. With an eigenvalue gap `nu < 0`, `Phi_n` alone grows like `e^{|nu| t}`, so at
+large s it overflowed while the exponential underflowed: `0 * inf = NaN`. One NaN sample made the whole s-integral NaN,
+and the convergence check raised (loud, not silent). Every coupled unequal-D model with two distinct masses was
+affected; `tests/test_dyson_dressing.py::test_unequal_D_loops_order3_runs` and `::test_unequal_D_loop_dressing_ladder`
+(slow) raised it.
+
+- Each term is now one exponential, `(-1)^n expm(-t (Z + m0 I))[0, n]` on the Opitz matrix whose nodes are the
+  eigenvalues themselves (Re > 0), which only decays. Values that were finite before are unchanged to rounding.
+- The s-integral stops where its own decay bound `e^{-mu_min |tau|} e^{-2 v^2}` (times polynomials of degree
+  <= 2 order + 2) is below e^{-800}, checked to be exactly 0 there, instead of sampling an infinite interval.
+- Regression test `tests/test_dyson_large_gap.py`: closed-form divided differences, finite to t = 1e6 with nu < 0, and
+  a mass-gap-3 unequal-D tree that converges geometrically to the exact Lyapunov tree on the line.
+
+The two slow ladder tests still fail, now loudly on the spatial memory guard (the coupled loop at dressing order 2 / 3
+needs 6.4 / 10.8 GB per chamber at the default grids, against a 6 GB budget); that is a separate #55 memory
+regression (before #55 they ran at ~1.5 GB), followed up separately.
+
+### Mean-field roots do not depend on the field's units; stable roots first (audit wave W6, follow-up)
+
+- **Every root is found and selectable in every unit.** A field with no declared domain is seeded on its
+  non-negative half line; a negative root was selectable only when a seed happened to overshoot to it, which
+  depends on the units: the cubic drift `-(x - 0.3 s)(x + 1.1 s)(x - 1.7 s)/s^2` had the roots -1.1, 0.3, 1.7 at
+  s = 1 but lost -1.1 s at s = 1e-5 (and `fixed_point_index` 1 and 2 both returned 1.7e-5). The mirrored seeds'
+  roots (they were only reported, `mf_unsearched_roots`, now always empty) are selectable like any other. With
+  `domain='real'` the root 1.7 s was lost at s >= 1e5: the second-pass seed boxes are now repeated (up to 3
+  rounds) for the root scales they discover. The roots, their order and the selection are now identical up to
+  the factor s for s = 1e-8 .. 1e8.
+- **`fixed_point_index` with stability analysis off: the linearly stable roots come first** (each group ordered
+  by the first field's distance from 0, ties ascending; a change of units keeps the order), wherever the linearization decides (`.equation` rows with `Dt` terms, no
+  kernels): the default index 0 is a stable root whenever one exists. Before, roots were ascending on the axis, so
+  index 0 could be an unstable root. Where the linearization does not decide (kernels, `.set_mf_equation`
+  models), the order is unchanged and the roots only the mirrored seeds reach follow the others. Every tracked
+  model selects the same root as before and the zoo is unchanged (bit-identical; dendritic_quad_soma_sigmoid
+  1.5e-16, run-to-run scatter); `reaction_diffusion_2d` and `reaction_diffusion_quadratic_1d` list their unstable
+  negative root second (2 saddles instead of 1). Tests that selected by the ascending order were updated.
+- **`.set_mf_equation` models: the iteration saddles are the unknowns again** (the compound ones substituted),
+  the full system only when that finds no root. Since the W6 single solver the full system was searched first, so
+  a compound saddle with no declared domain (a voltage, negative at the stable root) was seeded on its
+  non-negative box: a two-neuron exponential Hawkes model written with its voltage selected the unstable upper
+  rate (n* 3.407 vs the stable 0.2789) while its spike-only twin selected the stable one. Both select 0.2789
+  again (the pre-W6 root). The same model written with `.equation` rows (the full system) selects it too: a
+  kernel symbol in an `.equation` row is now its integral (it raised NameError), and the stable-first order uses
+  the static linearization (each kernel at its integral) for models with kernels as well (ordering only: the
+  unstable-saddle refusal still skips them). Tracked `.set_mf_equation` models: same roots, saddles still at round-off (50-digit
+  check), C(tau) within 1.5e-16 of main on the A/B grid; zoo spike_reset k2 l1 (and grouped) 1.3e-14 (ulp-level saddle
+  differences amplified by the one loop), every other entry bit-identical or <= 5.5e-16.
+- **An unstable selected root is refused by name** with the analyzer off (`preflight=False`):
+  `UnstableSaddleError` names the stable indices (it surfaced as `PoleFreePropagatorError`). With the analyzer on,
+  `G2_UNSTABLE_SADDLE` refuses it as before.
+
+### Noise library, symbolic covariance, complex realizations, simulator arrays (audit wave W6, library group)
+
+- **`NormalInverseGaussian` with parameter-named `alpha` / `beta` runs (LOUD-01).** Its CGF
+  `sqrt(a^2 - b^2) - sqrt(a^2 - (b + theta)^2)` was expanded by Maxima into `I*sqrt(b^2 - a^2)` for the second root
+  when `alpha`, `beta` are symbols, a nonzero `K(0)` the mean-field check refused. The CGF is now written with the one
+  root `g = sqrt(alpha^2 - beta^2)` and a series around 1 (`K(0) = 0` identically). The mean and `C(0)` equal the
+  closed forms (`delta beta / g`, `kappa_2 / (2 mu)`) to round-off; a literal NIG moves by at most 1 ulp (`C(0)`
+  0.06954412153194652 -> 0.0695441215319465 on the test model).
+- **Symbolic C2 `tree_covariance` of a fully coupled float model (GEN-08).** A 3-field linear SDE with float
+  coefficients failed (`K * G != identity`, or `NonRationalPropagatorError` on a `^1.000` exponent): the pipeline's
+  float `G` was rationalized entry by entry, which is not the exact inverse. With `K` available, `G = K^-1` is now
+  computed exactly in the rational field (a supplied `G` is checked against it numerically, so a convention mismatch
+  is still refused) and a float-typed integral exponent is an integer. The float model equals its rational twin and
+  the Lyapunov covariance to 1.7e-15. Results of models that passed before are unchanged (their `G` was the exact
+  inverse).
+- **Complex-coefficient realizations get the exact Hurwitz test and the a-posteriori refusal (GEN-15).** The Routh
+  test returned `None` over `QQ[I]`, so `realize_K` never checked a complex realization: the graded Pade-24 4-field
+  cycle with one entry multiplied by `1 + I/1000` was accepted while its real twin was refused as `ill_conditioned`.
+  The test now runs on `p(s) conj(p)(s)` (real rational coefficients, the same root real parts): both are refused.
+  Agrees with the numerical eigenvalues on 200 random complex matrices.
+- **`build_sim_arrays` (multi-population Hawkes simulator) reads the coupling signs from the model (GEN-16).** The
+  sign of `W` came from the literal population names (`E` +, `I` -; any other name +): an A/B-named copy of an E/I
+  model simulated an all-excitatory network. The sign is now that of `d v* / d w_ij` in the model's own saddle
+  equation (at the saddle), so the A/B copy gives the E/I `W`. The time constant is read from `taug<P><Q>`,
+  `tau_g<P><Q>`, `taug` or `tau_g` (a scalar applies to every pair); a pair whose kernel filters (an
+  omega-dependent image) and has none now raises instead of a silent 1.0 (an instantaneous kernel keeps the unused
+  1.0). Tracked models: `W` and `tau_g` unchanged.
+
+### One mean-field solver, no spelling-keyed machinery, fixed Hawkes/GTaS templates (audit wave W6)
+
+- **Every model gets the same multi-root mean-field solver (GEN-02).** Models declared with `.set_mf_equation(...)`
+  went to a single-root `fsolve` iteration from four fixed unit-scale guesses (8 of the 12 zoo models); now their
+  saddle equations `s - rhs(s) = 0` go through the `.equation` solver: every root (`mf_all_roots`),
+  `fixed_point_index` selects among them (it was ignored), unit-free seeds, Newton refinement to round-off.
+  `api._mean_field.solve_mean_field` is the one front door (`compute_cumulants`, the expand-time sector check, the
+  analyzer, the symbolic routes). When the full saddle system has no root on the default search (a compound saddle
+  far out, e.g. a voltage of -100), the iteration saddles are solved alone with the others substituted, as before.
+  The same roots are selected on every tracked model; the saddles move by their old error (saddle error vs 50-digit
+  roots, main -> now: quadratic_hawkes_alpha 1.4e-11 -> 2.9e-16, spike_reset 9.9e-13 -> 4.6e-17, dendritic 2.8e-12
+  -> 2.5e-16, quad_exp 2.8e-14 -> 1.4e-16, linear models <= 2.5e-16 both). Zoo moves (max relative over the
+  entry's arrays): spike_reset k2 l1 (also grouped) 9.0e-11, quadratic_hawkes_alpha 1.4e-11, quad_exp 1.4e-11,
+  spike_reset k1 l1 2.9e-12, dendritic_quad_soma_sigmoid 2.1e-13, linear_hawkes 2.2e-16; every other entry
+  bit-identical. `stability_analysis(True)` on a model with only `.set_mf_equation` rows now raises (there are no
+  `Dt` terms to linearize; it was ignored). The roots (`mf_values`, `mf_all_roots`, `linear_stability(root=)`) are
+  keyed by each field's declared saddle name (`<field>star` unless declared otherwise). The solver dict no longer
+  carries `nstar_vals` / `vstar_vals` / `phi_deriv_vals`, and `solve_mean_field` needs a ModelBuilder model (one
+  that declares its populations; hand-written dicts without them did not run through `compute_cumulants` either).
+- **`n_populations=N` is an explicit population (GEN-01).** `ModelBuilder(name, n_populations=N)` without
+  `.population(...)` now declares the population `pop` of size N (indexed fields, parameters, kernels, one-argument
+  functions and `.equation` rows without `population=` are indexed by it); the flat-population branch that read
+  the names `nstar`/`vstar`/`E`/`g` (and `lambda_X`/`p_part`) is retired. An exact relabeling of the tracked
+  `linear_hawkes` model (`n, v, E, g -> r, u, b, k`, or `E` or `g` alone) was refused with "MF sector non-zero"; it
+  now gives the same numbers (`linear_hawkes` itself: bit-identical C(tau), saddle = closed form). A two-population
+  spatial model with a nonlinear coupling (`.equation` without `population=`) solved population 1 only and failed
+  its MF check; both are solved (OU closed form to 1e-13). When the expand-time sector check cannot run its
+  numerical check, the error now names the solver's exception (it said 'N/A').
+- **Saddle = the builder's `mean_field` flag, one naming service (GEN-03, GEN-04).** New `api.naming`. A real
+  parameter named `tstar` was hidden from `dd.param_names` / defaults and refused by `dd.run` (a `star` suffix
+  meant "saddle"); a saddle declared under any other name (`rate_mf`) was missed by the symbolic route, the
+  1-point mean, the report labels and the builder's auto-derived saddle text. Retired: the `.*star\d*` regex,
+  the `'d'`-prefix stripping, the `nstar`/`vstar`/`mstar` result fallbacks, the n/v/m table of `api.access`
+  (without a naming convention only internal names are accepted), the `'nstar'` default of the MF text compilers,
+  the `'star'` substring test of the operator-IR mean annihilation.
+- **Field names ending in digits (GEN-07).** `x1` was the ring variable `dx11`, parsed as `('dx', 11)`: every
+  spelling of the leg was refused, and `dx1` pop 1 collided with `dx` pop 11. A base ending in a digit (or `_`) now
+  gets a separator (`dx1_1`); letters-only names are unchanged. Digit-named models equal their letter twins bit for
+  bit. A saddle declared under another name now survives save / load (`api.model_serialize` dropped it).
+- **GTaS / Hawkes templates fixed and tested (GEN-05, GEN-06).** GTaS cumulants are those of the cluster process:
+  mixed-cell kappa3 / kappa4 were exactly 0 (Monte Carlo 29.6 +- 2.2 for a Campbell value 30.6 at T = 50; now the
+  Campbell integral `lambda p^2` exactly), and the kappa2 cross term ignored the leg order. `HawkesAction`,
+  `ExpSynapticKernel`, `DeltaKernel` and `GTaSNoise` read only their own name fields; `add_gtas_noise` declares
+  its parameters without values (it filled in 0.25 / 1.7 / 0.6 / 0 / 1 silently); the delta-kernel
+  specialization survives any call order. A template-built linear Hawkes model equals the text-built
+  `linear_hawkes` bit for bit (also renamed, either order).
+- **Order-2 noise kernels are evaluated in their own leg orientation (found with GEN-05).** Phase J read every
+  cumulant spec of a noise vertex at the first spec's tau, so an asymmetric cross kernel (`k_ij(tau) !=
+  k_ij(-tau)`, e.g. the GTaS shift law) was symmetrized: `<m1(t) m2(t+tau)>` was the average of the two
+  orientations. Each spec now carries its orientation (`k_ji(tau) = k_ij(-tau)`); GTaS `<m1 m2>` and `<m2 m1>`
+  equal the closed form to 1e-16, on both Phase J engines (the state-space engine hands noise-kernel diagrams to
+  the same route) and grouped. Cross-field CGF rows (`response_legs=['xt', 'yt']`) were right (two errors
+  cancelled) and are bit-identical; a reconstructed leg-field order now also passes the leg indices in the row's
+  own order at every cumulant order (an index-asymmetric coefficient of a cross-field row was read with permuted
+  indices). Such a model expanded before this change can be served from a stale expand cache: delete its
+  `saved_models/<model>/expand_*` files (the cache version is not bumped, which would re-expand every model).
+- **Noise means with Gamma functions (LOUD-02).** `CGMY` (or any library source) with a parameter-named exponent
+  stopped with `NameError: factorial` in the saddle solve; `gamma` / `factorial` are now in the solver namespaces
+  (mean and `C(0)` equal the closed forms).
+- **Symbolic loop route (GEN-17):** derived symbols (`phi0_i`, Taylor coefficients `phi{k}_i`) are no longer
+  offered as free parameters.
+- **Analyzer (W6s follow-up):** the spatial G3 check looked up `GradX` on the namespace (it lives there as a global
+  symbol), so every model with a drift or gradient vertex at a non-zero saddle got `G3_SPATIAL_FORM` ("rate checks
+  skipped"); the spatial rate checks now run.
+
+### Pole engine: unit-invariant thresholds (audit wave W4b)
+
+The pole engine (`DAEDALUS_PHASE_J_ENGINE=poles`, the supported backup of the state-space default) had absolute
+thresholds that changed answers under an exact change of time or field units. Each is now relative to the problem's
+own scale, and each fix is tested with exact time-rescaled (or field-rescaled) twins, units changed by 1e-6 to 1e6,
+against the state-space engine or a closed form (`tests/test_audit_w4b_pole_units.py`).
+Zoo A/B on BOTH engines (`use_cache=False`, base = main c8b869c): default engine 17 of 18 runnable public entries
+bit-identical, `dendritic_quad_soma_sigmoid` within 2.8e-16 (main's own scatter); pole engine 15 of 16 bit-identical,
+`spike_reset-k2-l1-grouped` within 4.1e-15 (main's own cross-process scatter on that route: repeated main runs differ
+by as much); analyzer codes identical except `ou_quartic_two_dim_color_corr` on the pole engine, which now reports
+`info:G6_ILL_CONDITIONED` (13 subset sums above their unit-correct floor, worst ratio 2.76; values bit-identical,
+`G6_ACCURACY` unchanged at 6.1e-13). No zoo number moves beyond 1e-15 except that scatter.
+
+- **Kernels with cos / sin / cosh / sinh** (`_extract_exp_modes`): `r e^{-rt} cos(rt)` at `r = 2000` was fitted as
+  ONE real exponential, because the fixed probe times 0.37, 1.9 and 4.3 underflowed and compared nothing; the one-loop
+  C was 39 % off with no warning (1.532e-3 instead of 1.105e-3 at τ = 0). At `r = 2` the same kernel was refused
+  ("Phase J could not evaluate 3 diagrams", one-loop C = 0). The probe times are now multiples of the kernel's own
+  time unit, and trig factors are written as exponentials first, so the kernel splits into its complex modes. Both
+  twins now give the state-space value (1.10487e-3, 9.6889e-4, 1.8371e-4 at τ = 0, 0.5, 2; agreement 1e-15). A trig
+  kernel that does not decay (`cos(ωt)` alone) is still refused. The state-space engine gets the same fix where it
+  used this function (a mixed cos / sin / cosh kernel at rates 1e-4 was refused there too).
+- **Residues from the numerical tiers** (when the exact tier fails): a residue entry below 1e-12 of the LARGEST entry
+  at its pole was set to 0. A field in small units (`x' = -x + c z` with `c = 1e-14`) lost its genuine `C_xz`
+  (pole-engine value 0 instead of 1.33e-14), and `propagator['C_mats']` was wrong on every engine. Entries are now
+  zero only when they are structural zeros of `K^{-1}` (exact), or rounding noise relative to the SAME entry's size
+  on a small circle around the pole (a quarter of the distance to the nearest other zero, at most half the pole's
+  modulus: a circle as wide as a far zero clipped a genuine residue, CI). Residues now agree with the exact tier
+  entry by entry (1e-12).
+- **The numerical tiers are no longer entered silently**: an exact-tier inverse that raised or ran out of time, or a
+  repeated root the cluster route did not resolve, now gives a `PoleResidueWarning`. When the exact pole record
+  exists, the analyzer reports `G3_RESIDUES_NUMERICAL_TIER`.
+- **Poles from the numerical tiers**: the retarded floor (`Im ω > 1e-9`), the pre-Newton dedup radius (1e-5), the
+  Newton exits and steps (`|det| < 1e-13`, `1e-7 (1 + |ω|)`) and the probe frequencies were absolute. In slow units
+  (`a = 1e-4`, `b = 1.05e-4`) two poles were merged, and `C_xx` came out 236 times too large with no warning. Every
+  root of `det K(ω)` is now Newton-refined with relative steps and kept only if `det K` vanishes there. A zero off the
+  real axis (|Im| > 1e-3 |ω|) keeps its sign; one near it is a retarded pole when `Im ω` exceeds 100 times its OWN
+  first-order rounding error (from the singular vectors of `K(ω)`: invariant under scaling and non-normality),
+  never a threshold set by other roots (one Newton routine; the three drifted copies are gone). After a
+  leading-coefficient trim drops genuine poles, the untrimmed polynomial's roots are the candidates (one per root;
+  restored and trimmed copies of an ill-conditioned slow pole could otherwise both be kept).
+- **Retarded poles of the exact tier and of the cluster analysis** (`api._pole_clusters`): a decay rate below the
+  absolute 1e-9 was dropped silently. Example: `y' = -b y` with `b = 5e-10` next to a unit-rate field, after
+  downgrading `G2_MARGINAL_MODE`, gave `C_yy = 0` instead of 0.2. Its 1000-times-faster twin kept the pole. The
+  decision is now made per root: a root clearly off the real axis keeps its sign; when a root is within 1e-3 of the
+  axis (relative), or 1e3 times smaller than the largest, all roots of the exact `Q(ω)` are computed at 60 digits,
+  matched one to one, and the near ones decided there (an exact zero root via `Q(0) = 0`); a root that cannot be
+  matched sends the propagator to the exact 50-digit route. The cluster analysis decides per root at its 50 digits
+  (exact zero roots from the exact factors). A
+  first version of this fix used a floor relative to the LARGEST root, which dropped the pole of a model whose
+  float parameters leave a genuine far root (a cancelling mass matrix: root ~1e16 times the pole) -- on the exact
+  tier on every platform, and on the numerical tier where that far root verifies (CI, Linux); both are tests now.
+- **Kernels written as complex exponentials** (`e^{(-r ± i r) t}` with `r` positive): the structural transform
+  refused the complex rate `(1 ∓ i) r` as "not known to be positive"; the REAL part is what must be positive (the
+  convergence condition), and is now checked. Where Sage's own integral of such a kernel fails (seen on the Linux
+  conda stack), the kernel had no image and the mean-field check took it as normalised (gain 1 against the
+  solver's 1/2), refusing a valid model with "saddle does not satisfy its own equations". Growing or undamped
+  terms are still refused.
+- **Poset chain simplex** (k ≥ 3, m ≥ 3 regions): scalar lower bounds within an absolute 1e-9 were treated as one. In
+  units 1e9 times finer, the lowers 0 and 5e-10 of a region with upper 2e-9 were merged, and the subset came out
+  36.6 % low (its unit twin went to the exact route). The tolerance is now 1e-12 of the poset's largest bound
+  (`POSET_LOWER_RTOL`).
+- **DBM / box-free conditioning floor** (`dbm_integral`): the absolute floor `COND_ATOL · scale` had the units of the
+  integrand, not of the integral. The same integral changed from `ill_conditioned` to `ok` when time was rescaled
+  (the ratio scaled as λ^-m). The pole route also passed `Σ|C|` without `e^{Re E}`, so an ill-conditioned closed
+  form in a correlator tail (`e^{-30}`) was accepted with relative error 1.2e-6 and its mp retry skipped. The
+  default scale is now `integral_scale = Σ|C| e^{Re E} · ∏_v min(w_v, 1/max|β|)`: the integrand times a volume in
+  the fastest exponent's time unit, capped by the region's own extent `w_v`. The route uses it, and the DD routes'
+  error accounting (counters for G6) uses the same volume. At rates of order one this is the old floor. One
+  consequence: a single-variable cancellation between near-equal SLOW rates (`a = -1e-3`) is accepted in double
+  precision, as its unit-rate twin always was, instead of going to the mp retry.
+
+### Test-suite precision (audit wave W5)
+
+Tests, CI and the environment only; no library code changed and no public number moved.
+
+- **A public exact-oracle suite runs in CI** (`tests/test_public_oracles.py`, references in `tests/oracles_public/refs.py`,
+  mpmath only, no package code): linear Gaussian SDEs (non-normal 3-field drift, correlated noise, a Jordan block, poles
+  1e-7 apart; Lyapunov + expm), Levy-driven linear SDEs at k = 2..4 (closed form), linear Hawkes rates and two-point
+  functions (Markov embedding), 1-D polynomial drifts loop by loop at unequal times (backward generator; the Boltzmann
+  series 1, -3, 24, -297), the delayed OU process (exact BVP), Erlang kernels, the switch-on transient (Van Loan),
+  colored noise (exact one-loop mass shift) and the 1-D Allen-Cahn tree and one loop. Tolerance 1e-12 relative to the
+  cell's scale on both the state-space and the pole engine. The equal-time
+  one loop (2e-6..7e-6 off before the exact equal-time loop rule) agrees to 3.7e-13.
+- **Mutation-killing tests** (`tests/test_audit_w5_mutation_kills.py`) for the audit's surviving mutants: Laurent
+  residues at double and triple poles, the pole-cluster cancellation factor, the Taylor degree selection of the
+  state-space exponential, and the exact delayed tree (rational K0, dynamic delayed K1, against a spectral integral; the
+  neutral-system refusal). Each test was checked to fail on its mutant.
+- **Tolerances tightened to the measured accuracy**: 327 assertions that were >= 100x looser than the worst error the
+  suite achieves (or exact under a loose tolerance) now sit at max(1e-12, the decade above 100x the worst error on
+  either the local or the CI stack); 12 were left alone (semantic thresholds, or already at the floor). Ten `pytest.approx` checks on values far
+  below 1 get `abs=0` (the default `abs=1e-12` made them vacuous, e.g. a 2e-20 residue), and a stochastic check whose
+  expected value was below its own 5-sigma band now runs at a lag where it is not. Three assertions that ran within
+  2x of their tolerance on CI's stack got a decade of room.
+- **New tests for untested public paths**: `dd.prediagram_mappings`, `RationalKernel` at a delta contact,
+  `Cumulant.smooth`, phase-type jumps from floats and a symbolic rate, the simulator's delayed-kernel ring buffer and
+  `record=`, a lift-the-bound test for the tree enumeration's |V2| bound, exact counts in the type-assignment tests,
+  and the README's Python snippets run as written (`tests/test_readme_snippets.py`).
+- **Slow tests run weekly and on demand** (`.github/workflows/slow-tests.yml`, three shards); the two tests whose
+  footprint exceeds 12 GB are marked `bigmem` and run only when asked. The analyzer's cold-cache counterparts of its
+  warm-cache skips are slow tests, so they now run there. A test that needs a git checkout skips outside one.
+- **`environment.yml` pins the exact stack CI runs** (python 3.12, numpy 2.3.5, scipy 1.17.1, sympy 1.13.3,
+  numba 0.65.1; the supported ranges stay in a comment), and CI prints the resolved versions.
+
+### Spatial engine: exact equal-time loops, derivative-vertex accuracy, approximate status (audit W6s follow-up)
+
+**Behaviour change -- these runs now REFUSE (`SpatialUVDivergenceError`); main returned grid-dependent numbers:**
+tracked `combined_allencahn_modelb_kpz_1d` at `max_ell >= 1` (d = 1), and the Model B and KPZ one-loop bubbles at
+d = 2.  Details in the UV-count item below.
+
+- **The UV power count includes derivative-vertex momenta** (`omega -= r/2`, r the even part of the form factor's
+  degree along the subgraph's loop directions), at any d. Genuinely divergent loops refuse
+  (`SpatialUVDivergenceError`); they used to return grid-dependent numbers:
+  - the Model B and KPZ one-loop bubbles at d = 2 (omega = 0);
+  - tracked `combined_allencahn_modelb_kpz_1d` at max_ell >= 1 (d = 1): the KPZ self-loop
+    <(dphi)^2> = int dk k^2 C(k) (omega = -1/2) feeds the Allen-Cahn vertex; on main its one-loop C(x=0.5,
+    tau=0.5) was -0.354 / -0.906 / -2.897 at SPATIAL_GRID_NS = 24 / 48 / 96 (tree 0.149).
+  Pure KPZ / Model B / Burgers at d = 1 are UV-finite and unchanged by the count.
+- **Equal external times (k = 2 at tau = 0, k-point events at one time) use the radial-simplex rule.** Every edge
+  weight is homogeneous there, so the radial integral is a closed-form Bessel-K (it carries the heat-kernel factor
+  e^{-x^2/4B} that the product grid resolved only jointly in (t, sigma)) and the simplex is integrated spectrally
+  (tanh-sinh stick breaking, adaptive order to 1e-9). Plain vertices, simplex dimension <= 4 (every one-loop k = 2
+  diagram, the k = 3 tree, the phi^3 two-loop diagrams). Numbers move at tau = 0 only:
+  - tracked `allen_cahn_1d_subcritical_infinite` one loop (mu 1.5, D 0.5, T 0.8, lam 0.15): was 1.2e-5 relative off
+    the exact tadpole mass shift in the one-loop correction, now 1e-13;
+  - zoo `spatial-allen_cahn_1d-l2`: 3 of 14 arrays (the tau = 0 values) move by up to 6.5e-6 relative (the
+    (16, 14) grid's error); wall 5.3 -> 18 s;
+  - a d = 2 bubble was 6e-4 off at the default grid; the k = 3 tree 1.8e-5.
+  Above dimension 4 the grid stays (a 2x refinement only when it fits the memory budget and 2e7 samples, which
+  it does not at the default grids). `SPATIAL_EQTIME=0` restores the grid, `SPATIAL_EQTIME_RTOL` (default 1e-9)
+  trades accuracy for time (one-loop phi^2 on 64 points: 6 s, the grid 0.4 s at 1e-5);
+  `result['spatial_info']['equal_time']` records the orders and changes.
+- **Derivative-vertex loops (KPZ, Model B, Burgers), any tau:** the form factor makes the loop-shrink corner an
+  integrable rho^(-1/2) singularity, which the product grid resolved like n^-2 (the KPZ C-C bubble at q = 0.5,
+  tau = 0 was 6.3 % off at the default grid; fixed 8-node kink segments capped tau != 0 at 2e-3). These diagrams
+  now use sigma = s_cap v^6 and kink segments with n_t nodes: the bubble is ~1e-4, the total C ~1e-6. Zoo
+  `spatial-reaction_diffusion_conserved_1d-l1`: 2 of 11 arrays move by up to 4.5e-4 relative (toward main's own
+  refined grid: main default 1.1e-4 off its (44, 48) value, now 2.7e-5); wall 1.4 -> 3.6 s.
+- **A spatial result is `status='ok'` or `'approximate'`, never ok when not certified.** Approximate (with
+  `result['spatial_accuracy']`, a `SpatialAccuracyWarning`, G6 `G6_SPATIAL_DERIVATIVE_LOOP` /
+  `G6_SPATIAL_EQUAL_TIME`; `policy={'mode': 'strict'}` raises `SpatialAccuracyError`): any derivative-vertex loop
+  (with the measured spread against a 0.7x coarser grid), equal-time diagrams left on the grid, coupled loops at
+  tau = 0 and coupled k-point events at equal times (zoo `spatial-coupled_rd_2species_1d-l1`: values
+  bit-identical, now approximate), `SPATIAL_INTEGRATOR=mc` / `bessel`.
+- In a mixed model a diagram whose vertices are all plain no longer gets a (constant) form factor.
+- `compute_spatial_kpoint` derivative records also report the coarse-grid spread.
+
+### Spatial engine: population legs, operators, constant drift, Dyson tree, memory guard (audit wave W6s)
+
+Models that were not affected keep their numbers bit for bit (zoo A/B below).
+
+- **Multi-population spatial fields: a leg `(name, population)` is that population.** The leg->field map stripped
+  the population digit, so `('p', 2)` computed population 1 (the default route then failed its own certification;
+  `certify=False` and the bespoke tree returned population 1 silently). Each population now equals its
+  single-population twin bit for bit (tree and one loop) and the closed form to 1e-13. An absent population or a
+  bare name of a multi-population field raises; a one-population field still accepts any label.
+- **A parameter inside a spatial operator at a non-zero saddle:** `Lap(lam*p^2)` aborted ("bilinear '__mean__'
+  has no v1 lowering") while `lam*Lap(p^2)` ran. Any operator argument free of fields and coordinates is a
+  constant and is annihilated (`kill_means(keep_syms=)`); the two spellings agree bit for bit and the tree matches
+  the closed form with `D_eff = DD - 2*lam*p*` to 1e-12.
+- **Constant drift `v*Dx(phi, 0)` is computed (it was ignored or crashed).** A drift shared by every field is
+  removed exactly by the Galilean boost: every driver (k = 2 tree and loops, coupled tree and loops, k >= 3)
+  evaluates the drift-free theory at `x - v*tau` (convention `C(x, tau) = <phi(0,0) phi(x,tau)>`; the k-point slot
+  j at `x_j - v*tau_j`; off-grid `total_C` too). Before: the diagonal tree dropped the drift (`certify=False`,
+  9.4e-3 off the exact advected OU), the default route crashed with a TypeError, the k = 2 loop guard used an
+  absolute 1e-9, the coupled drivers took `.real` of the purely imaginary `V` and never read the `GradX` symbol
+  (the namespace has no `GradX` attribute), so a coupled drift crashed (TypeError). Now: exact advected OU (erfc
+  closed form, line and periodic image sum) to 6e-17, and its exact rate-rescaled twins (1e-6, 1e8) to 6e-17.
+  Unequal drifts, cross-advection, a real `V` and `GradX^2` terms refuse, with thresholds relative to the velocity
+  scale `sqrt(|eig M| |eig D|)`; a drift at d >= 2 refuses.
+- **Unequal-diffusion (Dyson) coupled tree: no q-grid.** The dressed tree used a fixed `q_cut = 60` /
+  `n_q = 6000` cosine transform (infinite line), a fixed 1201-mode sum (periodic) and a fixed radial grid (d >= 2).
+  Each Dyson term's `q -> x` transform is now the Laguerre-Gaussian closed form and only an adaptive,
+  error-checked s-integral remains (`dyson_dressing.dressed_tree_C_x`); a periodic box sums images or dual modes to
+  convergence. Order 6 matches the exact unequal-D (Lyapunov) tree to 1.4e-8 on the line and at L = 3 and L = 400
+  (the order-6 truncation). At order 2 (truncation 3.25e-5) main was 7.0e-5 off on the line and 4.9e-5 at L = 400
+  (now 3.25e-5 on both; L = 3 was already converged) and 25-140x slower. `SPATIAL_FORCE_NUMERICAL_FT=1` keeps the grid transform as a
+  cross-check.
+- **k >= 3 derivative vertices (KPZ, Model B, Burgers) through `compute_cumulants(k>=3, spatial_points=)`:** the
+  k-point driver dropped the form factor, so the vertex was integrated as a plain `phi^2` (Model B's conserved
+  `c*Lap(p^2)` came out as exactly minus the plain `c*p^2` twin: `int dx1 dx2 kappa3 / int |kappa3|` = +1.00 where
+  conservation requires 0; now -0.048 at grid step 0.5 and -0.013 at 0.25, the O(h^2) trapezoid error). The d = 1
+  form factor reads each momentum symbol by its index (`q1` used to read `q[0]` when `q0` was absent; same for loop
+  symbols on the fallback paths) and builds the multivariate moment over all k-1 external momenta (a form factor in
+  `q0` alone had none and refused).
+- **Spatial memory guard inside every chamber.** `diagram_kinematic` checks each chamber's exact sample count against
+  `full_integrator.chamber_peak_bytes` (sample arrays, Symanzik blocks, the `(P, n_x)` heat kernel, derivative
+  moments, the d >= 2 Gauss-Hermite grid `gh^{L d}`), so the k-point driver and the d >= 2 q-path are guarded (they
+  ran unguarded: > 5 GB at k = 3, one loop, two points; 14.7 GB at d = 2, two loops, a 7-node grid). The k = 2
+  up-front guard uses the same estimate (it priced one `(P, n_x)` array x 2.5, under-counting small `n_x` 2-3x).
+  Measured tracemalloc peaks are 0.4-0.9 of the estimate. Runs whose chamber exceeds the budget now refuse
+  (`SpatialMemoryBudgetError`); the k = 2 guard is less strict at large `n_x` (it charged 40 x 8 bytes per sample
+  per output point, the real cost is ~2.5 x 8).
+
+### Fixed: unit-dependent thresholds on the default route (audit wave W4a)
+
+An exact change of units (a field measured in other units, `x -> s x`, or time in other units, `t -> t/a`) no
+longer changes a verdict or a number beyond rescaling it. Each absolute threshold below became relative to the
+model's own scale; `tests/test_unit_invariance.py` checks twins rescaled by up to 1e+-12 (tracked `ou_quartic`,
+`ou_quartic_colored`, inline models; 35 of its cases fail before this change and two more hang).
+
+- **Mean-field DAE solver** (`api/_mean_field_dae.py`): a converged point is a root when each residual row is
+  below 1e-7 of that row's linear terms at the point (a fresh finite-difference Jacobian); it was `max|R| <= 1e-7`
+  absolute, which rejected every root of a model with rates ~1e9 and, in small field units, accepted points far
+  from the root (a two-field model in 1e-6 units: saddle off by 3e-5, correlator by 5e-8). Roots are refined by
+  Newton steps to round-off (hybr stopped at ~1e-11: population models agreed with their permuted / unrolled
+  twins to 1.2e-10 only, now 6e-15); a component that is zero within its error estimate is set to an exact 0.
+  Roots are merged componentwise relative to their size and their error estimates (default `atol` now 0, was
+  1e-10: the roots {1, 2, 3}e-9 of a cubic merged into one). The default seed box is unchanged; a second pass
+  seeds a box at the scale of every root found far off that box (the cubic in field units 1e-3 found only 3s,
+  and `fixed_point_index=0` silently returned 3s instead of s), and when the default box finds nothing a ladder
+  of boxes over the decades 1e-12 .. 1e12 is tried (field units 1e-6 gave G2_NO_SADDLE). Roots with a negative
+  value in a field of undeclared domain stay outside `fixed_point_index` exactly as before (found from the
+  mirrored seeds, with the same warning). A model whose roots lie below a fifth of its largest parameter value can
+  therefore find roots it missed before, and `fixed_point_index` counts them (a cubic with roots 0.1, 0.2, 0.3 and
+  K = 100 selected 0.3 before, 0.1 now). The linear-stability tolerance is 1e-12 of the model's fastest rate read
+  off the pencil (was 1e-9 absolute; not relative to the largest eigenvalue, which a stiff model's fast mode or an
+  algebraic mode's QZ value ~1e15 would inflate). An equation that cannot be evaluated returns 1e100 (was 1e10, below the terms of a model with
+  rates ~1e11). The result carries `mf_errors` (error estimate of each selected value).
+- **Mean-field sector checks** (expand time and the selected root, shared rule
+  `engine.core.field_theory.mf_sector_residual`): residual <= 1e-6 x (sum of |terms|) plus the residual the
+  saddle's own error estimates explain. Before: an absolute 1e-9 at expand time refused valid models in field
+  units >= 1e5 or with rates >= 1e8 ("does not satisfy its own equations"), and the selected-root check's
+  absolute floor 1e-7 passed a wrong equation in small units.
+- **Analyzer** (`api/analyze.py`): the marginal-mode band is 1e-8 of the largest eigenvalue (or pole) with no
+  floor of 1.0 (a stable model in slow time units, rates 1e-9, was refused as G2_MARGINAL_MODE); the spatial
+  rate checks compare M, D and M + Vq + Dq^2 each with its own scale; the negative-variance test is relative to
+  the covariance (a small noise with a negative variance passed). Unchanged and unit invariant: a mode slower
+  than 1e-8 of the fastest is still reported marginal (two decoupled rates 1 and 1e9 are refused in every unit).
+- **G2-K Lambert W** (`api/_kernel_stability.py`): a root strictly right of the band is 'unstable' even when
+  another sits on the axis (was 'marginal'); the band is 1e-9 of the root plus the 30-digit rounding of the
+  model's rates (was absolute 1e-9: slow stable delayed models were 'marginal'); the branch count no longer grows with the time unit (8e7
+  branches at a 1e9 rescaling: a hang). The acausal-image and delay-dedup tests are relative.
+- **Delta-contact rule** (`Cumulant.integrate_against`, `contact=None`): a kernel's jump at 0 is judged against
+  the kernel's own size at 0 (a floor of 1.0 took the jump of a 1e-15 kernel for round-off and used L(0+)).
+  `kernel_at_zero(..., with_scale=True)` returns that size.
+- **PhaseType** (`api/noise.py`): the singularity test is relative to the sub-generator (rates below 1e-4 were
+  refused), the row-sum test to each row (rows of rates ~1e6 failed on +1e-10 of round-off); the MGF is written
+  `1 + theta alpha (-theta I - T)^-1 1` (the same function, exactly 1 at 0, formed without Maxima, which
+  overflowed at rates ~1e6). A compound Poisson source accepts a float `M(0) = 1 +- 1e-12` with a symbolic rate
+  (`CompoundPoisson('lam', Hyperexponential([1/3]*3, ...))` was refused with "K(0) != 0").
+- **`symbolic_out.numeric_inverse_transform`**: the contact term is the limit of the even part along the decades
+  up to 1e60 (was its value at omega = 1e9), the quadrature runs in omega / omega_s (omega_s the spectrum's
+  half-width), and `epsabs=None` (new default) is 1e-12 of the integrand's own size. Before: tau = 0 was 100 % off
+  for rates >= 1e6 or <= 1e-6, and 3e307 came back at 1e-9.
+
+- **k = 2 tau grid** (`compute_cumulants`): a grid value is the equal-time point when it is 0 to round-off of the
+  grid's own scale, and `total_C(t0, t1)` ties times within 1e-12 relative. Before, an absolute 1e-12: a model in
+  fast time units (rates 1e12, lags ~1e-13) returned C(0) at every lag below 1e-12 with status 'ok' (a
+  two-field damped rotation: 30-85 % off).
+
+Numbers that move: only models that hit one of the cases above. Zoo A/B: 23 runnable public entries (`use_cache=False`, warm-up discarded, base main c8b869c): 17 bit-identical; `dendritic_quad_soma_sigmoid` 1.5e-16, `multipopulation_test` 1.5e-16, `quadratic_hawkes_alpha` 2.0e-16, `spike_reset` k=1 1.8e-16 and k=2 1.4e-15 (two runs of main differ by the same 1.4e-15; the branch equals one of them); analyzer codes and wall times unchanged; 5 entries refuse identically on both sides (memory budget, UV, pole-free). No zoo number moves beyond main's own scatter.
+
+### Changed: macOS never forks; `DAEDALUS_PARALLEL=0` kill switch; the OBJC fork-safety flag is never set
 
 - **macOS never forks**, in any process (notebook, terminal IPython, script, pytest). `engine.fork_safety.fork_unsafe`
   is True for the `fork` start method on macOS, and every fork-based pool (Phase J `total_C_batch` /
@@ -33,7 +2244,7 @@ which still used the 0.1.0 rules; `DAEDALUS_PHASE_J_LEGACY=1` reproduces it.
   only) a forked child that runs Maxima and a full ECL garbage collection within a timeout. The fork bit-identity
   tests skip on macOS; Linux CI runs them.
 
-#### Fixed: the fork guard missed the SageMath Jupyter kernel
+### Fixed: the fork guard missed the SageMath Jupyter kernel
 
 `engine.fork_safety.fork_unsafe_in_notebook` tested the shell's class name for exactly `ZMQInteractiveShell`. The
 SageMath 10.x kernel uses the subclass `SageZMQInteractiveShell`, so inside Sage notebooks on macOS the guard returned
@@ -42,7 +2253,7 @@ The guard now treats any Jupyter kernel as unsafe for fork: `ipykernel` loaded, 
 shell's MRO, or a shell with a kernel. Those runs fall back to serial with the existing warning. Numbers do not move.
 Regression tests: `tests/test_fork_safety.py` (Sage subclass, loaded `ipykernel`, shell with a kernel).
 
-#### Front end: CGF rows, Markovian embedding, kernels, model files, delay controller (audit wave W3b)
+### Front end: CGF rows, Markovian embedding, kernels, model files, delay controller (audit wave W3b)
 
 Silent wrong numbers before; models that were not affected keep their numbers bit for bit (zoo A/B below).
 
@@ -81,7 +2292,7 @@ discarded, `use_cache=False`, base main ab19bcb): 23 runnable entries; 5 spatial
 order is derived from them); order sequence and chosen order unchanged; `status` is now `'target_missed'` in all
 four (each misses its target, as before, with a `DelayOrderWarning`).
 
-#### Fixed: conductance-kernel legs, cache staleness and unit-dependent thresholds (audit wave 3c)
+### Fixed: conductance-kernel legs, cache staleness and unit-dependent thresholds (audit wave 3c)
 
 Numbers move only for the models each item names (silent-wrong or refused before); every other model is
 unchanged (zoo A/B below).
@@ -136,7 +2347,7 @@ Tests: `tests/test_audit_wave3_kernel_slots.py`, `tests/test_audit_wave3_caches.
 `tests/test_audit_wave3_thresholds.py` (Markov-embedded twins, the indexed-kernel twin, cold-vs-warm caches, the
 manifest, exact time-rescaled twins, closed forms).
 
-#### Fixed: audit wave W3a -- silent wrong numbers on the `dd.run` route
+### Fixed: audit wave W3a -- silent wrong numbers on the `dd.run` route
 
 Regression tests: `tests/test_audit_w3a_core.py`. Cumulants do not move (zoo
 A/B bit-identical); the MOMENT outputs below do.
@@ -194,7 +2405,7 @@ A/B bit-identical); the MOMENT outputs below do.
   replaced by 41 evenly spaced points now warns and is recorded in
   `result['_kpoint_tau_resampled']`.
 
-#### Changed: k = 2 τ = 0 is the exact Itô left limit by default (`DAEDALUS_TAU0=exact`)
+### Changed: k = 2 τ = 0 is the exact Itô left limit by default (`DAEDALUS_TAU0=exact`)
 
 **Numbers move:** every k = 2 τ = 0 value moves, and only those. This covers the `C_tau` / `C_tau_by_ell` grid point
 at τ = 0, `total_C(t, t)`, and the exact delayed tree's τ = 0. The point used to be C(−1e−6), whose relative error is
@@ -235,7 +2446,7 @@ Tests:
 - Example notebooks: no printed value changes at its shown precision (the τ = 0 values are printed with 2-4
   significant digits).
 
-#### Spatial engine: quadrature and UV (audit wave 2, group 3)
+### Spatial engine: quadrature and UV (audit wave 2, group 3)
 
 Numbers move (silent-wrong before):
 
@@ -286,7 +2497,7 @@ Numbers move (silent-wrong before):
   (samples x spectral assignments) arrays unguarded).
 
 
-#### Spatial engine: loop scope guards (audit wave 2, group 2)
+### Spatial engine: loop scope guards (audit wave 2, group 2)
 
 - **Multi-field models with a diagonal kinetic block** (fields mixed only
   through the noise, e.g. `-Ta*at^2*(1+c*b^2)`): loop edges that carry another
@@ -310,7 +2521,7 @@ Numbers move (silent-wrong before):
   momentum-dependent noise) raises; it used to become 0 silently.
 
 
-#### Fixed: audit fix wave 1 -- simulation estimators (F1 group 4)
+### Fixed: audit fix wave 1 -- simulation estimators (F1 group 4)
 
 Regression tests: `tests/test_audit_wave1_estimators.py` and the transposed oracle check in
 `tests/test_coupled_rd_sim.py`. Package numbers do not move. Simulation reference curves that validation compares
@@ -332,7 +2543,7 @@ against do.
   estimator and the oracle. It used the transpose, so off-diagonal entries of a non-symmetric M at τ ≠ 0 were swapped
   relative to the pipeline.
 
-#### Fixed: audit fix wave 1 -- outputs (F1 group 3)
+### Fixed: audit fix wave 1 -- outputs (F1 group 3)
 
 Regression tests: `tests/test_audit_wave1_outputs.py`. Each test is the audit's reproducer and fails on the old code.
 - **`symbolic_out`:**
@@ -360,7 +2571,7 @@ Regression tests: `tests/test_audit_wave1_outputs.py`. Each test is the audit's 
   - `slice_me` refuses a NaN base lag. It used to be pinned at the left limit.
 - **`save_csv` writes 17 significant digits** (round-trip exact), instead of 10.
 
-#### Fixed: audit fix wave 1 -- noise library front end (F1 group 2)
+### Fixed: audit fix wave 1 -- noise library front end (F1 group 2)
 
 Regression tests: `tests/test_audit_wave1_noise.py`. No computed number moves. A run that was silently wrong is
 now refused, and so are invalid noise declarations.
@@ -385,7 +2596,7 @@ now refused, and so are invalid noise declarations.
   A negative scale or mean (the reflected, negative-jump laws `Exponential(-1)`, `Gamma(k, -s)`, `GammaProcess(r, -s)`)
   stays valid.
 
-#### Fixed: audit fix wave 1 -- core accuracy (F1 group 1)
+### Fixed: audit fix wave 1 -- core accuracy (F1 group 1)
 
 Every fix has a regression test in `tests/test_audit_wave1.py`. Zoo A/B (11 public entries, separate processes,
 warm-up discarded, `use_cache=False`, base main 4a9e932):
@@ -423,7 +2634,7 @@ warm-up discarded, `use_cache=False`, base main 4a9e932):
   mid-stream left a silently truncated tree list. Fewer prediagrams were then written to a correctly stamped cache
   file. It now raises `RuntimeError` with gentreeg's stderr.
 
-#### Spatial engine: k=2 completion, lag convention, total_C (audit wave 2)
+### Spatial engine: k=2 completion, lag convention, total_C (audit wave 2)
 
 Numbers move (silent-wrong before):
 
@@ -445,7 +2656,7 @@ Numbers move (silent-wrong before):
   single-field d=1 tree (exact closed form).
 
 
-#### Changed: memory pre-pass is honest, `discard=` evaluates one diagram at a time, dressed lines are minimal (item 61)
+### Changed: memory pre-pass is honest, `discard=` evaluates one diagram at a time, dressed lines are minimal (item 61)
 
 - **Honest pre-pass** (`final_integral.estimate_modesum_plans`, `statespace.diagram_estimate`).
   - The exact-zero-prefactor test now also drops diagrams charged the state-space estimate.
@@ -482,7 +2693,7 @@ Numbers move (silent-wrong before):
   - Zoo: only `conductance` (k = 2, one loop) builds dressed lines; its values move by <= 2.0e-16. No other entry
     builds a dressed line.
 
-#### Fixed: known-bugs sweep (item 60)
+### Fixed: known-bugs sweep (item 60)
 
 Numbers move only where they were wrong: a conductance vertex mixing a plain and a kernel term (bug 14, below).
 Zoo A/B (11 public entries, separate processes, warm-up discarded): bit-identical except `spike_reset` k = 2
@@ -537,7 +2748,7 @@ Zoo A/B (11 public entries, separate processes, warm-up discarded): bit-identica
 - Checked, already fixed on main: the delta-in-heaviside DC gain (bug 1, #20; end-to-end test added) and the
   stale `legacy_baseline[multipopulation_test]` slow test (bug 6, refrozen in #20; passes on both engines).
 
-#### Added: kernel direct terms at vertex legs; the bare-delay refusal is per line (item 56)
+### Added: kernel direct terms at vertex legs; the bare-delay refusal is per line (item 56)
 
 Numbers move only for models with a bare hard delay at a vertex leg (`x*x(t - d)`, a bare delay inside a rate
 nonlinearity), which now run the (n, n) Padé approximant instead of item 47's strictly proper `[n-1/n]` rerun: the
@@ -577,7 +2788,7 @@ proper kernel takes exactly the old code paths).
   -4.71e-4: the strictly proper approximant converges slowly for loop terms. With `order='auto'`, `x*x(t - d)` stops
   at n = 8 in 9.5 s; item 47's double pass needed `[15/16]` (113 s).
 
-#### Fixed: tier-1 residues no longer clipped across entries; memory budgets follow the machine (item 53)
+### Fixed: tier-1 residues no longer clipped across entries; memory budgets follow the machine (item 53)
 
 - **Residue clip.** The tier-1 (exact-membership, double-precision) residues were zeroed below 1e-12 of the LARGEST
   entry at their pole. Membership is exact, so every member residue is exactly nonzero and the clip could only drop a
@@ -601,7 +2812,7 @@ proper kernel takes exactly the old code paths).
   by the order of the additions only: d = 1 bit-identical, d = 2 <= 4e-16 relative, d = 3 <= 8.5e-15 relative where
   the sum cancels (old and new are equally far, <= 5e-15, from an exact `math.fsum` of the same terms).
 
-#### Fixed: mean-field saddle (round 3, item 52)
+### Fixed: mean-field saddle (round 3, item 52)
 
 - **Kernels whose integral is not 1.** `Conv(K, constant)` at the saddle is now `K(omega = 0)·constant`
   (the kernel's integral, read off its frequency image; a delay factor counts 1). It was the constant
@@ -629,7 +2840,7 @@ proper kernel takes exactly the old code paths).
   (`'a*exp(Em + c*vstar)'`, not only `vstar[i]`); it was a parse error. Results equal the 1-element
   population form bit for bit.
 
-#### Added: matrix-exponential output for every k >= 3 chamber, and the exact delayed tree's pairing and spectrum (item 54)
+### Added: matrix-exponential output for every k >= 3 chamber, and the exact delayed tree's pairing and spectrum (item 54)
 
 No computed number moves (output side only).
 
@@ -652,7 +2863,7 @@ No computed number moves (output side only).
 - **Mode merging.** More than 2,000 mode terms are now merged by exact rate first and clustered row by row
   (before: an n x n comparison, 7 GB for the middle chambers). Smaller lists take the old path unchanged.
 
-#### Added: point-process front end (round 2, item 46)
+### Added: point-process front end (round 2, item 46)
 
 No existing number moves (no existing model uses the new paths).
 - `SDE.point_process('n', rate, population=..., size=...)` declares a spike train with conditional
@@ -672,7 +2883,7 @@ No existing number moves (no existing model uses the new paths).
   Gaussian sources, kernels realized exactly as state-space filters (delays by a ring buffer);
   `cross_covariance` and `mean_rate` estimators with batch-means errors.
 
-#### Fixed: package warnings were hidden under `sage -python` and the Sage kernel (item 51)
+### Fixed: package warnings were hidden under `sage -python` and the Sage kernel (item 51)
 
 `DelayOrderWarning`, `PhaseJIncompleteWarning`, `PhaseJEngineFallbackWarning`, `PhaseJDivergenceWarning`,
 `PhaseJNquadFallbackWarning`, `GroupedDeltaRecordsDroppedWarning` and `StaleResultWarning` were never shown in Sage.
@@ -688,7 +2899,7 @@ Results still carried their `status` and cap fields. No number moves.
   another message of the same category keeps working. Applies to both copies (`api.save`, `engine`'s
   `final_integral`) and every call site.
 
-#### Added: delay kernels inside nonlinear terms (round 2, item 47)
+### Added: delay kernels inside nonlinear terms (round 2, item 47)
 
 A hard delay inside a nonlinear term (`x*x(t - d)`) used to return `status='incomplete'` with a warning. It now runs.
 No number that was computed before moves: only runs that came back incomplete take the new path.
@@ -723,7 +2934,7 @@ No number that was computed before moves: only runs that came back incomplete ta
 - **Limit.** The 2-neuron spike-only one loop exceeds the Phase J memory guard (estimate about 122 GB over 1,446
   diagrams: every leg is a dressed line). Its voltage form runs.
 
-#### Added: noise library, finite-moment Levy sources and samplers (round 2, item 48)
+### Added: noise library, finite-moment Levy sources and samplers (round 2, item 48)
 
 No existing number moves (existing noise tests unchanged, zoo bit-identical).
 
@@ -742,7 +2953,7 @@ No existing number moves (existing noise tests unchanged, zoo bit-identical).
   `Meixner` (numerical inversion of the exact density); `simulate_ou_paths` is the Levy-driven OU simulator.
 - Inline `sde:` config blocks accept the new source types.
 
-#### Fixed: a declared parameter named `e` was read as Euler's number (round 2, item 48)
+### Fixed: a declared parameter named `e` was read as Euler's number (round 2, item 48)
 
 `SDE().parameter('e', ...)` with `Poisson(rate='e', size='e')` printed `exp(1)` in the action while the drift's `e` was
 the parameter, a silently wrong action and saddle. `SDE.parameter / field / define_function / define_kernel / noise(expose=)`
@@ -750,7 +2961,7 @@ now refuse the names `e`, `pi`, `I`, the keywords (`sum`, `for`, `in`, `if`, `el
 Python keywords and the elementary-function names with `SDEError` (population labels only refuse `Dt`, `Conv`, `t`,
 `theta` and Python keywords: they are loop-set labels, never symbols; `I` stays a valid population name).
 
-#### Added: matrix-exponential triples for conductance-kernel and delay-kernel models (S4b)
+### Added: matrix-exponential triples for conductance-kernel and delay-kernel models (S4b)
 
 Models with field × Conv (conductance) vertices now have triples, so `integrate_against` and `spectrum` are exact
 for them as well (one resolvent solve per block instead of quadrature). No number of `C_tau`, `C_tau_by_ell`, the
@@ -788,7 +2999,7 @@ branch are bit-identical on the tracked zoo, including its alpha-kernel conducta
     - The Phase J callables' quadrature of this model refuses long lags (a stiff segment), so there was no
       quadrature value to compare with.
 
-#### Fixed: float-literal coupled drifts, partial `parameters=`, NaN lags (round 2, item 49)
+### Fixed: float-literal coupled drifts, partial `parameters=`, NaN lags (round 2, item 49)
 
 Three input-handling bugs; no number that was computed before moves (the zoo is bit-identical wherever it built).
 
@@ -815,7 +3026,7 @@ Three input-handling bugs; no number that was computed before moves (the zoo is 
   which refuses it.  `dd.Config` rejects non-finite `tau_grid`, `chi_grid`, `times`, `tau_max`, `tau_step` and
   `kpoint_base_lags`.
 
-#### Changed: balanced truncation of the state-space realizations; the delay order controller measures its cost (item 45)
+### Changed: balanced truncation of the state-space realizations; the delay order controller measures its cost (item 45)
 
 Every per-entry realization of the propagator and every conductance kernel (`api/_realization.py`) is now
 **balanced-truncated** to a relative H-infinity tolerance (default `1e-12`, 1 % of the pipeline's default accuracy
@@ -872,7 +3083,7 @@ state-space route's cost goes.  Model-agnostic: any rational kernel (Padé delay
   at 1e-10 except one test that compares an Erlang-32 OU tree pointwise to 1e-11 (a lag where |C| is 0.003 moved by
   5e-12); at the 1e-12 default it passes -- one reason for the default.
 
-#### Added: symbolic loop corrections as rational functions (C3)
+### Added: symbolic loop corrections as rational functions (C3)
 
 `dd.symbolic_cumulant(model, k, max_ell, external_fields=...)` (`api/symbolic_loop.py`) returns the **equal-time
 cumulant** of every loop order as an exact rational function of the model parameters (and, on request, of the
@@ -902,7 +3113,7 @@ rational spectrum and, for small triples, `C(τ)` itself through C2's `tree_mode
   (`kernel_edge`), non-local noise kernels, subsets off the state-space route, spatial models, parameters entering
   through square roots (e.g. correlated-noise amplitudes `√(D1 D2)`: keep them numeric).
 
-#### Added: switch-on transients (non-stationary stage 1)
+### Added: switch-on transients (non-stationary stage 1)
 
 `compute_cumulants(..., t_min=T, times=...)` (and `dd.Config(t_min=..., times=...)`) computes the cumulants of a
 **switch-on transient**: the fluctuations about the selected mean-field saddle start at zero at the absolute time
@@ -945,7 +3156,7 @@ bit-identical to main on the tracked zoo (11 entries, k = 1, 2, 3, ℓ ≤ 2).
   ≤ 1e-13; t1 = t2 = t_min gives exactly 0; thread safety (callables from 8 threads next to a stationary
   evaluation).
 
-#### Added: delay kernels (Padé loops with an automatic order, exact tree, kernel-aware stability, delay simulator)
+### Added: delay kernels (Padé loops with an automatic order, exact tree, kernel-aware stability, delay simulator)
 
 A kernel image with a factor `exp(-I*omega*d)` (`d > 0`) is a delay kernel. Before, the analyzer stopped such a
 model (`G3_NONRATIONAL_KERNEL`); now `compute_cumulants` computes it (`api/delay.py`). No number of a model
@@ -995,7 +3206,7 @@ without a delay changes.
   stationary autocovariance of the scheme itself for linear scalar models (to separate statistics from the
   `O(dt)` bias).
 
-#### Fixed: the state-space route returned wrong numbers for some high-order rational kernels
+### Fixed: the state-space route returned wrong numbers for some high-order rational kernels
 
 `api._realization.realize_K` now checks a strongly graded realization a posteriori (balancing range above 1e6, or a
 Lyapunov margin <= 0 although the exact Routh test says Hurwitz): the rounded matrices' stationary output
@@ -1007,7 +3218,7 @@ Seen on a 4-field model with a Padé-24 / Padé-32 kernel on its cycle (|B| ~ 1e
 `G6_ACCURACY` reporting no problem; it now equals the pole engine's value. Ordinary models (balancing range within
 [0.125, 8]) are not checked and unchanged; the scalar Padé-24/32 realizations pass the check and stay on the route.
 
-#### Added: cumulants as matrix-exponential triples (C0, state-space stage S4)
+### Added: cumulants as matrix-exponential triples (C0, state-space stage S4)
 
 `dd.cumulant(result)` of a k = 2 result computed on the state-space route now also holds its smooth part as
 matrix-exponential triples, one per loop order and side: `C(τ) = c e^{G|τ|} x0` (`api/me_output.py`). Each block is
@@ -1043,7 +3254,7 @@ zoo); `spectrum()` values move within its old quadrature tolerance (its default 
   measured also: spike reset one loop 8.6e-15); pairings equal to quadrature within 1e-10; the linear-Hawkes spectrum
   equal to its closed form within 1e-12; k = 3 slices equal to `dd.run`'s (`tests/test_c0_output.py`).
 
-#### Changed: `inverse_transform` / `pair_with_kernel` run on the stage-C2 engine
+### Changed: `inverse_transform` / `pair_with_kernel` run on the stage-C2 engine
 
 `symbolic_out.inverse_transform` and `pair_with_kernel` (and the `TreeCovariance` methods) now use item 23's engine
 by default: any denominator degree (roots of factors of degree >= 3 are `RootOf` symbols), the half-plane split
@@ -1060,7 +3271,7 @@ The `legacy=True` dict has no `'modes'`, `'roots'` or `'assumptions'` keys. `dd.
 `integrate_against`, `inverse_transform`, `pair_with_kernel`, `AssumptionViolation`, `ModeTerm`, `CumulantME`,
 `RationalKernel`, `MEUnavailable`, `MEFallbackWarning`, `MEConditioningWarning` and `slice_me`.
 
-#### Fixed: compiled kernels accept `c*dirac_delta(t)` terms (`api/model_compiler.py`: `causal_exponential_ft`)
+### Fixed: compiled kernels accept `c*dirac_delta(t)` terms (`api/model_compiler.py`: `causal_exponential_ft`)
 
 A kernel given by `time_expr='(0.3*dirac_delta(t) + exp(-t/tau)/tau)*heaviside(t)'` was refused by the compiled
 transform ("factor dirac_delta(t) is not t^n or an exponential"). A `c*dirac_delta(t)` term, with or without a
@@ -1072,13 +3283,13 @@ to those of the same kernel given by `freq_image` (builder and SDE front end ali
 d != 0 is a delay, not a local term: it is refused with a message pointing to `Kernel.delay`. Kernels without delta
 terms are unchanged (same image string). No number of an existing model moves.
 
-#### Documentation: the state-space route and the engine choice
+### Documentation: the state-space route and the engine choice
 
 `ARCHITECTURE.md` describes `api/_realization.py` and `engine/integration/time_domain/statespace.py` (what each
 does, how the engine is chosen, `DAEDALUS_PHASE_J_ENGINE=poles`, `PHASE_J_MEM_BUDGET_GB`); the README has a short
 section on the engine choice.
 
-#### Changed: the state-space route is the default Phase J engine (`DAEDALUS_PHASE_J_ENGINE=poles` switches back)
+### Changed: the state-space route is the default Phase J engine (`DAEDALUS_PHASE_J_ENGINE=poles` switches back)
 
 The state-space subset integrator below is now used for every subset it can take; `DAEDALUS_PHASE_J_ENGINE=poles`
 restores the pole engine everywhere (the dispatch then never imports the module, and its numbers are those of
@@ -1138,7 +3349,7 @@ within 1e-13). In each case the value that moves is the pole engine's, checked a
 (A local zoo model whose one-loop cumulant is exactly 0 reads 0 on the route and ~1e-21 of rounding on the pole
 engine.)
 
-#### Changed: faster mean-field-sector check in `FieldTheory.expand`; no number moves
+### Changed: faster mean-field-sector check in `FieldTheory.expand`; no number moves
 
 `_verify_and_zero_mf_sector` ran `simplify_full` on every coefficient of the mean-field sector and, for the numerical
 tier, solved the saddle again for each of them. A coefficient that interval arithmetic (128 bits, at a point that
@@ -1152,7 +3363,7 @@ previous source). Whole zoo `expand()` 15.9 s -> 6.4 s; public models, taylor or
 (4) 0.45 -> 0.20, `multipopulation_test` (4) 0.28 -> 0.18; a polynomial-coefficient model with float coefficients
 (order 4) 12.9 -> 7.4 (the check 6.9 -> 1.4).
 
-#### Fixed: front-end and engine leftovers
+### Fixed: front-end and engine leftovers
 
 - A scalar model (no `.population()`) whose closure is given by `set_mf_equation('nstar', 'a*exp(Em + c*vstar[i])')`
   (or `define_function`) failed the mean-field self-check: its saddle parameters carry no `indexed_by`, so the
@@ -1178,13 +3389,13 @@ previous source). Whole zoo `expand()` 15.9 s -> 6.4 s; public models, taylor or
   `D[0](f)(...)` atoms cannot be written in the front end and the legacy `taylor()` leaves such an atom unexpanded when
   its argument is not a bare field (the per-atom route already agrees with it where it expands).
 
-#### Tests
+### Tests
 
 - `tests/test_phase_j_legacy_baseline.py::test_heavier_entries_reproduce[multipopulation_test-k2-l1-default]` (slow)
   failed at 1.5e-4: its stored tree level and `polytope_m0_direct` predate the pole-cluster resolution (item 21). The
   original baseline file is untouched; the two moved arrays and the counter are refrozen beside it.
 
-#### Added: state-space subset integrator (opt-in, DAEDALUS_PHASE_J_ENGINE=statespace) (`engine/integration/time_domain/statespace.py`, one dispatch point in `final_integral.py`; no number moves with the flag unset)
+### Added: state-space subset integrator (opt-in, DAEDALUS_PHASE_J_ENGINE=statespace) (`engine/integration/time_domain/statespace.py`, one dispatch point in `final_integral.py`; no number moves with the flag unset)
 
 A Phase J subset integral evaluated without poles, residues or pole tuples, on the realization layer
 `api/_realization.py` (`G(t) = C e^{At} B + D δ(t)`). Each smooth edge carries the minimal realization of ITS
@@ -1232,7 +3443,7 @@ need no special case. The module docstring has the method and a proof sketch.
   3.2 GB, values equal to 1.2e-14); its tree + one loop on a 201-point grid: 0.77 s batched, 1.45 s per point
   (Phase J 16 s).
 
-#### Fixed: front-end small bugs: SDE `time_expr` kernels, `Conv` on a bare field, `_is_single_function_call` (`api/sde.py`, `api/model_compiler.py`; no number moves)
+### Fixed: front-end small bugs: SDE `time_expr` kernels, `Conv` on a bare field, `_is_single_function_call` (`api/sde.py`, `api/model_compiler.py`; no number moves)
 
 - **SDE `time_expr` kernel integral.** `SDE._kernel_dc` (the kernel's integral for the mean-field equations) asked
   Maxima for the integral and failed on a difference of exponentials,
@@ -1250,7 +3461,7 @@ need no special case. The module docstring has the method and a proof sketch.
 - `SDE.notes` is rebuilt on every derivation (it already was; a test now pins that `equations()`, `build()` and
   `show()` do not duplicate entries).
 
-#### Changed: Phase J leaves exact-zero residue modes out of its pole-tuple plans; k >= 3 one loop from tens of minutes (or out of memory) to seconds (`final_integral.py`, `grouped_integral.py`, `daedalus.py`; no number moves)
+### Changed: Phase J leaves exact-zero residue modes out of its pole-tuple plans; k >= 3 one loop from tens of minutes (or out of memory) to seconds (`final_integral.py`, `grouped_integral.py`, `daedalus.py`; no number moves)
 
 Every propagator edge carried one mode per pole, including poles whose residue in that entry is exactly 0. A
 driven filter that does not feed back (red noise on an oscillator) makes `K` block triangular, and the entries
@@ -1277,7 +3488,7 @@ instead of 0.97 M for a 4-field one with two.
   in-process A/B against main, warm-up discarded: 40 of 42 entries bit-identical, the other 2 raise the same
   error on both sides, total wall 0.99x.
 
-#### Added: Phase J memory budget `PHASE_J_MEM_BUDGET_GB` (default 6) (`final_integral.py`, `api/compute.py`, `api/_grouped_phase_j.py`)
+### Added: Phase J memory budget `PHASE_J_MEM_BUDGET_GB` (default 6) (`final_integral.py`, `api/compute.py`, `api/_grouped_phase_j.py`)
 
 Phase J refuses rather than exhausting memory. A pre-pass at the start of Phase J estimates the tuples every
 plan will hold (`estimate_modesum_plans`: per diagram, the nonzero modes of each propagator edge, the δ-subset
@@ -1293,7 +3504,7 @@ budget (`PHASE_J_MEM_BUDGET_GB` in GB, or `off`). The estimate is in `result['ph
 (`diagnostics['phase_j_memory']`) and in the assumptions ledger (`phase_j_memory_budget`). No zoo entry is near
 the default budget.
 
-#### Changed: pure-integrator mean-field equations are accepted (`api/model.py`, `api/_mean_field_dae.py`)
+### Changed: pure-integrator mean-field equations are accepted (`api/model.py`, `api/_mean_field_dae.py`)
 
 `.equation(lhs='Dt*h[i]', rhs='-om*T[i]')`, whose LHS vanishes at Dt = 0, used to be refused with a request to
 move the algebraic part to the LHS. It now builds: the saddle text is derived as for the moved form
@@ -1308,7 +3519,7 @@ as written for the joint DAE solve. Three cases are refused with a clear message
 Models without a pure-integrator equation are untouched. Tests: `tests/test_zero_mode_pruning.py`,
 `tests/test_mf_lhs_coefficient.py`.
 
-#### Added: state-space realization of propagators (internal, not yet used by Phase J) (`api/_realization.py`)
+### Added: state-space realization of propagators (internal, not yet used by Phase J) (`api/_realization.py`)
 
 `realize(prop, num_params)` writes the propagator `G(s) = K(s)^{-1}` (s = iω) as `C (sI − A)^{-1} B + D`,
 `G(t) = Θ(t) C e^{At} B + D δ(t)`, without an eigenvalue or a numerical root. The algebra is exact over QQ at
@@ -1330,7 +3541,7 @@ and any other `A` gets scipy's `expm`. `stationary_covariance(Q)` uses a Lyapuno
 refinement and refuses when `A` is not Hurwitz. Nothing in the pipeline
 calls the module yet; no number changes. Tests: `tests/test_realization.py`.
 
-#### Fixed: high-degree rational kernels and propagators gave C = 0 or a wrong C without a warning (`api/_propagator.py`, `api/analyze.py`)
+### Fixed: high-degree rational kernels and propagators gave C = 0 or a wrong C without a warning (`api/_propagator.py`, `api/analyze.py`)
 
 The exact propagator tier decided that a pole `p_k` of `Q(ω)` (the common denominator) is not a pole of entry
 `(i, j)` by an absolute test, `|Q_ij(p_k)| > 1e-9`, on the entry's monic denominator. At high degree its rounding
@@ -1368,7 +3579,7 @@ exact state-space references at 80 digits; `tests/test_residue_membership.py` ch
 ≤ 3.3e-13). Two-population linear Hawkes models with Erlang-8 and Erlang-16 kernels match too (measured ≤ 2.2e-14;
 not in the test suite, about 2 minutes each).
 
-#### Fixed: vertices with a field times a convolution, `x·Conv(g, y)`, were wrong, dropped or took days (`final_integral.py`, `api/_expand_cache.py`, `api/_diagrams.py`, `engine/core/vertices.py`)
+### Fixed: vertices with a field times a convolution, `x·Conv(g, y)`, were wrong, dropped or took days (`final_integral.py`, `api/_expand_cache.py`, `api/_diagrams.py`, `engine/core/vertices.py`)
 
 Such a vertex (a "conductance" synapse `v·(g∗n)`, any `x·(g∗y)` coupling) puts its `y` leg at its own time `s`,
 joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which one a run met depended on the cache:
@@ -1414,7 +3625,7 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
   kernel that is not a finite exponential sum are refused by name (write the filter as auxiliary linear fields);
   between separated rates the result equals the Markov embedding to 1.6e-13 at an 11 % gap.
 
-#### Fixed: the propagator and typed-diagram caches served another model with the same name (`api/_propagator.py`, `api/_diagrams.py`; pre-existing)
+### Fixed: the propagator and typed-diagram caches served another model with the same name (`api/_propagator.py`, `api/_diagrams.py`; pre-existing)
 
 - Both caches are keyed by the model name; a model that differs only in a kernel's image (or any other text) got the
   other model's propagator: e.g. an alpha-kernel model returned an exponential-kernel model's numbers exactly. Both
@@ -1431,7 +3642,7 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
   correction to 7e-15, k = 3 at tree level to 5e-14.
 - No tracked model has such a vertex; no tracked number moves.
 
-#### Fixed: a diagram Phase J cannot evaluate is no longer dropped silently (`api/compute.py`, `api/_grouped_phase_j.py`, `api/analyze.py`)
+### Fixed: a diagram Phase J cannot evaluate is no longer dropped silently (`api/compute.py`, `api/_grouped_phase_j.py`, `api/analyze.py`)
 
 - Before, such a diagram was listed in `phase_j_by_ell[ell]['skipped_kernel_ids']` and left out of `C_tau`, and
   `compute_cumulants` said nothing (on the grouped route, a diagram that failed inside the per-diagram fallback was
@@ -1443,7 +3654,7 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
   `phase_j_status` stamp (`load_provenance`), and `dd.run`'s moment assembly marks its result incomplete when one
   of its extra runs is.
 
-#### Added: high-precision exact route for ill-conditioned subsets (`dbm_integral.integrate_exp_sum_mp`)
+### Added: high-precision exact route for ill-conditioned subsets (`dbm_integral.integrate_exp_sum_mp`)
 
 - A DBM closed form that fails its conditioning test (its expansion cancels: near-equal decay rates) is evaluated
   once more by the same elimination in 40-digit arithmetic before the subset may go to quadrature
@@ -1452,7 +3663,7 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
   the double path is unchanged and thread safe). It answered the 9 subsets of the spiking model that needed 411 s
   of quadrature before the kernels were folded into lines (they now need neither).
 
-#### Fixed: a declared function applied to an expression, and `time_expr` kernels with symbolic time constants (`api/model_compiler.py`, `api/model.py`)
+### Fixed: a declared function applied to an expression, and `time_expr` kernels with symbolic time constants (`api/model_compiler.py`, `api/model.py`)
 
 - `define_function('phi', ['v'], 'a[i]*exp(v)')` called as `phi[i](Em[i] + sum(w[i,j]*Conv(r[i,j], n[j]) for j in E))`,
   or `g(a*x)` in an SDE drift, or any function whose formal argument names no field (`define_function('g', ['v'],
@@ -1474,17 +3685,17 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
   left behind. Where the rule does not apply, the error names the parameter(s) without `domain='positive'` and
   points to `freq_image=`. Kernels Sage already transformed keep Sage's image.
 
-#### Changed: documentation (no code path changes)
+### Changed: documentation (no code path changes)
 
 - README: the config-file section now says `daedalus run config.yaml` (the console script of `[project.scripts]`), not `dd run`, which is the name of the Python alias, not a command; `sage -python -m daedalus run ...` is unchanged. The same fix is in the module docstring and the missing-PyYAML message of `api/config_run.py` and in a test docstring.
 - ARCHITECTURE.md lists the modules added since 0.2.0 (`api/{config_run,sde,noise,cumulant,cumulant_plot,symbolic_out,_pole_clusters,_expand_cache,colored_to_markovian}.py`, `engine/integration/time_domain/{expdd,boxfree,dbm_integral}.py`) with one line each.
 - Tracked text no longer names models that are not in the public repository: the two perf tables and one sentence below that named a local two-field OU quartic model now describe it structurally, and `docs/spatial_pipeline.md` points at the public model and simulator paths (it still said `theories/...` and `models/...sim.py`).
 
-#### Added: notebook CI workflow (`.github/workflows/notebooks.yml`)
+### Added: notebook CI workflow (`.github/workflows/notebooks.yml`)
 
 - A separate workflow that executes every `notebooks/examples/**/*.ipynb` with `jupyter nbconvert --execute` (per-notebook and whole-job timeouts) in the same conda environment as `tests.yml`. It runs only on `workflow_dispatch` and a weekly schedule, writes the executed copies to a temporary directory (the shipped outputs are not touched) and uploads them as a build artifact.
 
-#### Changed: `FieldTheory.expand` on non-polynomial actions, minutes to about a second (`engine/core/field_theory.py`)
+### Changed: `FieldTheory.expand` on non-polynomial actions, minutes to about a second (`engine/core/field_theory.py`)
 
 - The action is now Taylor-expanded node by node: sums add, products and positive integer powers multiply with
   truncation at total degree `taylor_order` at every step, and each distinct non-polynomial atom (`exp`, `log`,
@@ -1511,7 +3722,7 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
   longer prints each ring element to test it for emptiness (`str()` of a ring element over SR compares every
   coefficient with 1 and could take 10 s; `api/compute.py`).
 
-#### Fixed: the SDE front end refuses drifts with no syntactic linear term (`api/sde.py`; no number moves for a model that built before)
+### Fixed: the SDE front end refuses drifts with no syntactic linear term (`api/sde.py`; no number moves for a model that built before)
 
 - `SDE.drift('x', '-x/(1+eps*x^2)')`, `'-x*exp(-eps*x^2)'`, an SGD logistic-loss gradient, or any drift
   whose linear coefficient contains a field, raised `SDEError: ... rhs has no linear term ... field-independent
@@ -1532,7 +3743,7 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
 - Still refused, with the workaround spelled out: a lhs or rhs that cannot be read symbolically (e.g. a
   population sum in the rhs), and a drift that does not depend on the field at all.
 
-#### Added: symbolic tree-level covariance in the time domain, any denominator degree (`api/symbolic_out.py`, stage C2)
+### Added: symbolic tree-level covariance in the time domain, any denominator degree (`api/symbolic_out.py`, stage C2)
 
 - `tree_modes(C0, omega)` / `TreeCovariance.modes(a, b)` return `C(tau)` as a
   `ModeSum`: terms `Mode(coeff, rate, power, side)`, each
@@ -1572,7 +3783,7 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
   linear Hawkes models (contact = mean rate), each also after positive
   domains were put on the same symbol names. No pipeline number changes.
 
-#### Added: regime advisories and a one-table report in the model analyzer (D3, D4)
+### Added: regime advisories and a one-table report in the model analyzer (D3, D4)
 
 - New gate G5 in `api/analyze.py`, read-only (no number moves; added preflight time is a few ms). `ModelTraits`
   gains `pole_rate_min`/`pole_rate_max` (decay-rate range of the poles), `tree_std` (tree-level standard
@@ -1594,7 +3805,7 @@ joined to the vertex time `t` by the kernel `g(t − s)`. Three defects; which o
   is an error (as in `dd.Config`); console script `daedalus` (`[project.scripts] daedalus = "daedalus:main"`); an inline
   `sde:` block can replace `model:` (single scalar populations; noise types of `api.noise`).
 
-#### Added: the δ components of a cumulant (no `C_tau` number moves)
+### Added: the δ components of a cumulant (no `C_tau` number moves)
 
 A shot-noise model (a point process: Hawkes, spike reset, δ spikes) has
 spikes `w δ(...)` in its cumulants, on hyperplanes of the external times (for
@@ -1624,7 +3835,7 @@ OUT of `C_tau` (unchanged: `C(0)` is the continuous part) and are now exposed:
   header). Files without it still load (`Cumulant.from_saved` then reports
   `complete=False`). The flag stamp gains `USE_SHOTNOISE_INTEGRATED`.
 
-#### Fixed: δ records that were dropped (records only; `C_tau` is bit-identical)
+### Fixed: δ records that were dropped (records only; `C_tau` is bit-identical)
 
 - Loop corrections to a δ weight were skipped: a shot-noise subset that keeps
   internal times after the δ elimination (e.g. the one-loop mean rate under

@@ -36,10 +36,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from scipy.linalg import expm, solve_continuous_lyapunov               # noqa: E402
 
-from api import compute_cumulants                                      # noqa: E402
-from api.model import TemporalModelBuilder                             # noqa: E402
-from api.noise import Gaussian                                         # noqa: E402
-from api.sde import SDE                                                # noqa: E402
+from daedalus.api import compute_cumulants                                      # noqa: E402
+from daedalus.api.model import TemporalModelBuilder                             # noqa: E402
+from daedalus.api.noise import Gaussian                                         # noqa: E402
+from daedalus.api.sde import SDE                                                # noqa: E402
 
 TAUS = [0.0, 0.5, 1.3]
 REPO = os.path.join(os.path.dirname(__file__), '..')
@@ -70,7 +70,7 @@ def _ou_cgf(kernel, mu=0.8, D=0.3):
             .declare_cgf_term('C', response_legs=['xt', 'xt'], order=2,
                               coefficient='2*D', kernel=kernel)
             .set_action_text('xt*((Dt+mu)*x)')
-            .equation(lhs='(Dt+mu)*x', rhs='0')
+            .mf_residual(lhs='(Dt+mu)*x', rhs='0')
             .build())
 
 
@@ -181,7 +181,7 @@ def _colored(action, mu=0.6, D=0.5, tauc=0.8, s=2.5, markov=True):
          .parameter('s', default=s, domain='positive')
          .declare_cgf_term('CXX', response_legs=['xt', 'xt'], order=2,
                            coefficient='2*D/tauc', kernel='exp(-abs(tau)/tauc)')
-         .set_action_text(action).equation(lhs='(Dt+mu)*x', rhs='0'))
+         .set_action_text(action).mf_residual(lhs='(Dt+mu)*x', rhs='0'))
     if not markov:
         b = b.markovianize(False)
     return b.build(), b
@@ -249,8 +249,8 @@ def test_markovianize_single_unit_populations_cross_correlated():
                                kernel='exp(-abs(tau)/tauc)')
     b = (b.set_action_text('sum(xt[i]*((Dt+mu)*x[i]) for i in pop_A) + '
                            'sum(yt[i]*((Dt+mu)*y[i]) for i in pop_B)')
-         .equation(lhs='(Dt+mu)*x', rhs='0', population='A')
-         .equation(lhs='(Dt+mu)*y', rhs='0', population='B'))
+         .mf_residual(lhs='(Dt+mu)*x', rhs='0', population='A')
+         .mf_residual(lhs='(Dt+mu)*y', rhs='0', population='B'))
     m = b.build()
     assert b._markovianize_applied['matched_rows'] == ['Cxx', 'Cyy', 'Cxy']
     c = D / tc
@@ -285,7 +285,7 @@ def test_redeclared_kernel_replaces_the_old_spec():
             b = b.define_kernel('g', freq_image='1/(1 + I*omega*tg)')
         assert any('re-declared' in str(x.message) for x in w) == redeclare
         return (b.set_action_text('xt*((Dt+mu)*x - J*Conv(g, x)) - D*xt^2')
-                .equation(lhs='(Dt+mu)*x', rhs='J*x').build()), b
+                .mf_residual(lhs='(Dt+mu)*x', rhs='J*x').build()), b
 
     # the symbol keeps its place and a custom registration
     b2 = (TemporalModelBuilder('kernel symbols').kernel('h').kernel('g', sage_name='z_custom')
@@ -320,8 +320,8 @@ def _load_file(path):
 
 
 def test_round_trip_keeps_physical_field_domain_and_saddle(tmp_path):
-    from api.model_serialize import load_spec_from_file, render_model_file
-    src = os.path.join(REPO, 'models', 'ou_quartic_double_well.model.py')
+    from daedalus.api.model_serialize import load_spec_from_file, render_model_file
+    src = os.path.join(REPO, 'daedalus', 'models', 'ou_quartic_double_well.model.py')
     spec = load_spec_from_file(src)
     assert [f.get('domain') for f in spec['physical_fields']] == ['real']
     out = tmp_path / 'rt.model.py'
@@ -342,11 +342,11 @@ def test_round_trip_keeps_physical_field_domain_and_saddle(tmp_path):
 
 
 def test_round_trip_field_switches_and_kernel_expressions(tmp_path):
-    from api.model_serialize import load_spec_from_file, render_model_file
+    from daedalus.api.model_serialize import load_spec_from_file, render_model_file
     src = tmp_path / 'sw.model.py'
     src.write_text(
-        'from api.model import TemporalModelBuilder\n'
-        'from api.delay import Kernel\n\n\n'
+        'from daedalus.api.model import TemporalModelBuilder\n'
+        'from daedalus.api.delay import Kernel\n\n\n'
         'def build():\n'
         '    return (\n'
         "        TemporalModelBuilder('switches', n_populations=1)\n"
@@ -374,10 +374,10 @@ def test_round_trip_field_switches_and_kernel_expressions(tmp_path):
 
 
 def test_loader_reports_keywords_it_cannot_carry(tmp_path):
-    from api.model_serialize import load_spec_from_file
+    from daedalus.api.model_serialize import load_spec_from_file
     src = tmp_path / 'odd.model.py'
     src.write_text(
-        'from api.model import TemporalModelBuilder\n\n\n'
+        'from daedalus.api.model import TemporalModelBuilder\n\n\n'
         'def build():\n'
         '    return (\n'
         "        TemporalModelBuilder('odd', n_populations=1)\n"
@@ -393,14 +393,14 @@ def test_loader_reports_keywords_it_cannot_carry(tmp_path):
 
 
 def test_loader_never_executes_kernel_expressions(tmp_path):
-    from api.model_serialize import load_spec_from_file
+    from daedalus.api.model_serialize import load_spec_from_file
     marker = tmp_path / 'executed.txt'
     src = tmp_path / 'esc.model.py'
     payload = ("Kernel.image(Kernel.__init__.__globals__['__builtins__']['open']"
                f"({str(marker)!r}, 'w').write('x') or '1')")
     src.write_text(
-        'from api.model import TemporalModelBuilder\n'
-        'from api.delay import Kernel\n\n\n'
+        'from daedalus.api.model import TemporalModelBuilder\n'
+        'from daedalus.api.delay import Kernel\n\n\n'
         'def build():\n'
         '    return (\n'
         "        TemporalModelBuilder('esc', n_populations=1)\n"
@@ -415,10 +415,10 @@ def test_loader_never_executes_kernel_expressions(tmp_path):
 
 
 def test_loader_warns_on_a_non_literal_cgf_kernel(tmp_path):
-    from api.model_serialize import load_spec_from_file
+    from daedalus.api.model_serialize import load_spec_from_file
     src = tmp_path / 'cgf.model.py'
     src.write_text(
-        'from api.model import TemporalModelBuilder\n'
+        'from daedalus.api.model import TemporalModelBuilder\n'
         "KSTR = 'exp(-abs(tau))'\n\n\n"
         'def build():\n'
         '    return (\n'
@@ -462,8 +462,8 @@ def test_delay_controller_k3_is_unit_invariant():
 
 
 def test_delay_target_missed_is_marked(monkeypatch):
-    import api.compute as _ac
-    from engine.integration.time_domain.final_integral import PhaseJResourceError
+    import daedalus.api.compute as _ac
+    from daedalus.engine.integration.time_domain.final_integral import PhaseJResourceError
     real = _ac.compute_cumulants
 
     def refuse_order_8(model, **kw):

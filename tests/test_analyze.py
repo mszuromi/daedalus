@@ -1,4 +1,4 @@
-"""Model analyzer (api/analyze.py): golden traits of every tracked model (A), a gallery of unsupported models
+"""Model analyzer (daedalus/api/analyze.py): golden traits of every tracked model (A), a gallery of unsupported models
 that must each produce their specific finding without an exception escaping (B), and non-interference: under 10 s
 per model and the model dict left unchanged (C).
 
@@ -7,7 +7,6 @@ multipopulation_test ~10 s) are timed only when the pipeline's expand cache is w
 never writes it."""
 import copy
 import importlib.util
-import time
 import types
 from pathlib import Path
 
@@ -17,14 +16,15 @@ import pytest
 pytest.importorskip('sage.all')
 from sage.all import SR, sin                                                  # noqa: E402
 
-from api import _expand_cache                                                 # noqa: E402
-from api.analyze import FINDING_CODES, Finding, ModelReport, Policy, analyze  # noqa: E402
-from api.model import TemporalModelBuilder                                    # noqa: E402
-from api.noise import CompoundPoisson, Dirac, Gaussian                        # noqa: E402
-from api.sde import SDE                                                       # noqa: E402
+from daedalus.api import _expand_cache                                                 # noqa: E402
+from daedalus.api.analyze import FINDING_CODES, Finding, ModelReport, Policy, analyze  # noqa: E402
+from daedalus.api.model import TemporalModelBuilder                                    # noqa: E402
+from daedalus.api.noise import CompoundPoisson, Dirac, Gaussian                        # noqa: E402
+from daedalus.api.sde import SDE                                                       # noqa: E402
+from tests._cputime import CpuClock  # noqa: E402
 
-MODELS = Path(__file__).resolve().parent.parent / 'models'
-BUDGET_S = 10.0
+MODELS = Path(__file__).resolve().parent.parent / 'daedalus' / 'models'
+BUDGET_S = 10.0            # CPU seconds (tests._cputime.CpuClock), not wall seconds
 HEAVY = {'dendritic_quad_soma_sigmoid', 'multipopulation_test'}   # cold expand >= budget
 
 
@@ -92,6 +92,10 @@ GOLDEN = {
     'toy_quartic_double_well': (1, True, _W, True, 'rational', 1, True, 'poles', True, 1, False,
                                 frozenset({'G5_LOOP_PARAMETER'})),
     # its defaults (mu = 0.1, eps = 0.1, D = 1) are far from perturbative: sigma ~ 4, g_eff ~ 10
+    # two coupled fields: poles i*0.5, i*1.5 (eigenvalues -0.5, -1.5 at the defaults); the slow mode puts the
+    # loop parameter eps*D/rate^2 at ~0.2: the D3 advisory
+    'ou_quartic_coupled':      (2, True, _W, True, 'rational', 2, True, _LIN, True, 1, False,
+                                frozenset({'G5_LOOP_PARAMETER'})),
     'ou_quartic_colored':      (2, True, _CM, True, 'rational', 2, True, _LIN, True, 1, False,
                                 frozenset({'G4_MARKOV_CONSENT_MISSING', 'G5_LOOP_PARAMETER'})),
     'ou_quartic_two_dim_color_corr': (4, True, _CM, True, 'rational', 3, True, _LIN, True, 1, False,
@@ -106,7 +110,7 @@ GOLDEN = {
     'single_population_spike_reset_test': (4, False, _W, False, 'rational', 2, True, 'poles', True, 1, True,
                                            _HAWKES),
     'quadratic_hawkes_alpha':  (4, False, _W, False, 'rational', 8, True, 'poles', True, 2, True, _HAWKES),
-    # two pole clusters (kappa ~ 1e2): G3_CLOSE_POLES is info since they are resolved (api._pole_clusters)
+    # two pole clusters (kappa ~ 1e2): G3_CLOSE_POLES is info since they are resolved (daedalus.api._pole_clusters)
     'multipopulation_test':    (8, False, _W, False, 'rational', 16, True, 'poles', True, 1, True, _HAWKES),
     'dendritic_quad_soma_sigmoid': (8, False, _W, False, 'rational', 4, True, 'poles', True, 1, True, _HAWKES),
     # spatial: G3 skipped; stability is the k = 0 (homogeneous) linearization
@@ -247,7 +251,7 @@ def _undriven():
             .physical_field('x').physical_field('y')
             .parameter('mu', default=1.0, domain='positive').parameter('D', default=1.0, domain='positive')
             .set_action_text('xt*((Dt+mu)*x) - D*xt^2 + yt*((Dt+mu)*y)')
-            .equation(lhs='(Dt+mu)*x', rhs='0').equation(lhs='(Dt+mu)*y', rhs='0')
+            .mf_residual(lhs='(Dt+mu)*x', rhs='0').mf_residual(lhs='(Dt+mu)*y', rhs='0')
             .build()), None
 
 
@@ -256,7 +260,7 @@ def _unstable():
             .physical_field('x')
             .parameter('a', default=0.5, domain='positive').parameter('D', default=1.0, domain='positive')
             .set_action_text('xt*((Dt - a)*x) - D*xt^2')
-            .equation(lhs='(Dt - a)*x', rhs='0')
+            .mf_residual(lhs='(Dt - a)*x', rhs='0')
             .build()), None
 
 
@@ -322,7 +326,7 @@ GALLERY = {
     'unstable saddle':       (_unstable, 'G2_UNSTABLE_SADDLE', 'unstable'),
     'explicit time':         (_time_dependent, 'G2_TIME_DEPENDENT', 'sin(t)'),
     'colored noise_structure': (_colored_noise_structure, 'G2_NOISE_STRUCTURE', "'colored'"),
-    # a delay is recognised (api.delay: Pade loops, exact tree), not refused
+    # a delay is recognised (daedalus.api.delay: Pade loops, exact tree), not refused
     'delay kernel':          (_delay_kernel, 'G3_DELAY_KERNEL', "d in ['d']"),
     'sqrt kernel':           (_sqrt_kernel, 'G3_NONRATIONAL_KERNEL', 'sqrt'),
     'missing external field': (_missing_external, 'G0_EXTERNAL_FIELD', "('y', 1) not in phys_idx"),
@@ -395,9 +399,9 @@ def test_fast_and_leaves_model_unchanged(name):
     if name in HEAVY and not _warm(name, model):
         pytest.skip(f'{name}: cold expand exceeds the budget; warm saved_models/ first')
     before = copy.deepcopy(model)
-    t0 = time.perf_counter()
+    clock = CpuClock()                           # CPU seconds: a loaded machine must not fail it
     analyze(model, question=q)
-    wall = time.perf_counter() - t0
+    wall = clock.elapsed()
     _same(model, before)
     assert wall < BUDGET_S, f'{name}: {wall:.2f}s'
 
@@ -430,7 +434,7 @@ def _erlang2_feedback(J):
             .parameter('D', default=0.1, domain='positive').parameter('tg', default=1.0, domain='positive')
             .define_kernel('g', freq_image='1/(1 + I*omega*tg)^2')
             .set_action_text('xt*((Dt + mu)*x + J*g*x) - D*xt^2')
-            .equation(lhs='(Dt + mu)*x', rhs='0').build())
+            .mf_residual(lhs='(Dt + mu)*x', rhs='0').build())
 
 
 def test_g2k_kernel_instability_of_a_rational_kernel_model():
@@ -450,7 +454,7 @@ def test_g2k_neutral_delay_is_refused_by_name():
          .parameter('d', default=1.0, domain='positive').parameter('D', default=0.1, domain='positive')
          .define_kernel('g', freq_image='I*omega*exp(-I*omega*d)')
          .set_action_text('xt*((Dt + 1)*x - 0.5*g*x) - D*xt^2')
-         .equation(lhs='(Dt + 1)*x', rhs='0').build())
+         .mf_residual(lhs='(Dt + 1)*x', rhs='0').build())
     r = analyze(m, question={'k': 2, 'external_fields': [('x', 1), ('x', 1)], 'max_ell': 0})
     hit = [f for f in r.findings if f.code == 'G2_NEUTRAL_DELAY']
     assert hit and hit[0].level == 'error' and r.traits.kernel_stability == 'neutral'
@@ -460,9 +464,9 @@ def test_delay_approximation_finding_levels():
     """G3_DELAY_APPROXIMATED: info when the target is met, a warning when not
     (strict: an error, recorded)."""
     import numpy as np
-    from api.sde import SDE
-    from api.noise import Gaussian
-    from api import compute_cumulants
+    from daedalus.api.sde import SDE
+    from daedalus.api.noise import Gaussian
+    from daedalus.api import compute_cumulants
     m = (SDE('Gallery delay approximated').parameter('a', default=1.0).parameter('c', default=-2.0)
          .parameter('d', default=0.5, domain='positive').parameter('eps', default=0.02)
          .parameter('D', default=0.1).field('x').drift('x', '-a*x + c*x(t - d) - eps*x^3')

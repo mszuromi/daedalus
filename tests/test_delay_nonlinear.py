@@ -1,5 +1,5 @@
 """
-Delay kernels inside nonlinear terms (``api.delay``).
+Delay kernels inside nonlinear terms (``daedalus.api.delay``).
 
 * A delayed strictly proper kernel at a vertex leg (a delayed leg operator
   inside a rate nonlinearity): the spike-only exponential Hawkes neuron with a
@@ -33,12 +33,12 @@ pytest.importorskip('sage.all')
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from api import compute_cumulants                                      # noqa: E402
-from api.delay import (DelayOrderWarning, pade_coefficients,          # noqa: E402
+from daedalus.api import compute_cumulants                                      # noqa: E402
+from daedalus.api.delay import (DelayOrderWarning, pade_coefficients,          # noqa: E402
                        pade_image, pade_mn_coefficients)
-from api.model import TemporalModelBuilder                             # noqa: E402
-from api.noise import Gaussian                                         # noqa: E402
-from api.sde import SDE                                                # noqa: E402
+from daedalus.api.model import TemporalModelBuilder                             # noqa: E402
+from daedalus.api.noise import Gaussian                                         # noqa: E402
+from daedalus.api.sde import SDE                                                # noqa: E402
 
 EXT = [('x', 1), ('x', 1)]
 TAU = np.array([0.0, 0.5, 2.0])
@@ -116,7 +116,7 @@ def _markov_product_model(name, n):
 
 
 def _counter(name):
-    from engine.integration.time_domain import final_integral as FI
+    from daedalus.engine.integration.time_domain import final_integral as FI
     return FI._RUNTIME_COUNTERS.get(name, 0)
 
 
@@ -133,7 +133,7 @@ def test_hard_delay_in_a_product_runs_the_all_pass_approximant():
             c0 = _counter('conv_lines_dressed_direct')
             rd = compute_cumulants(_product_model(f'dnl hard product {n}', freq_image='1',
                                                   delay='d'),
-                                   delay={'order': n, 'tree': 'pade'}, **kw)
+                                   delay={'estimate': False, 'order': n, 'tree': 'pade'}, **kw)
             assert _counter('conv_lines_dressed_direct') > c0
             rr = compute_cumulants(_product_model(f'dnl rational product {n}',
                                                   freq_image=_rational_text(n, n)), **kw)
@@ -161,10 +161,10 @@ def test_hard_delay_in_a_product_equals_its_markov_embedding(n):
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         rd = compute_cumulants(_product_model('dnl hard product mk', freq_image='1', delay='d'),
-                               delay={'order': n, 'tree': 'pade'}, **kw)
+                               delay={'estimate': False, 'order': n, 'tree': 'pade'}, **kw)
         # the stable saddle x* = sqrt(3) - 1 (the search may list the
         # unstable root -1 - sqrt(3) first; the analyzer refuses that one)
-        from api.analyze import AnalyzerError
+        from daedalus.api.analyze import AnalyzerError
         rm = None
         for fpi in (0, 1):
             try:
@@ -187,7 +187,7 @@ def test_undressable_line_falls_back_on_the_strictly_proper_approximant(monkeypa
     holds only a strictly proper kernel): refused by name in Phase J, and the
     driver reruns with the [n-1/n] approximant, equal to that rational kernel
     declared without a delay (the item-47 route)."""
-    from engine.integration.time_domain import final_integral as FI
+    from daedalus.engine.integration.time_domain import final_integral as FI
     monkeypatch.setattr(FI, 'DRESS_CONV_KERNELS', False)
     n = 4
     kw = dict(k=2, max_ell=1, external_fields=EXT, tau_grid=TAU, parallel=False,
@@ -196,7 +196,7 @@ def test_undressable_line_falls_back_on_the_strictly_proper_approximant(monkeypa
         warnings.simplefilter('ignore')
         c0 = _counter('conv_kernel_direct_refused')
         rd = compute_cumulants(_product_model('dnl hard product leg', freq_image='1', delay='d'),
-                               delay={'order': n, 'tree': 'pade'}, **kw)
+                               delay={'estimate': False, 'order': n, 'tree': 'pade'}, **kw)
         assert _counter('conv_kernel_direct_refused') > c0
         rr = compute_cumulants(_product_model('dnl rational product leg',
                                               freq_image=_rational_text(n - 1, n)), **kw)
@@ -215,7 +215,7 @@ def test_hard_delay_in_a_product_drift_form_converges_with_an_exact_tree(monkeyp
     limit as the strictly proper [n-1/n] approximant (forced by switching
     line dressing off) at n = 8 (simulation agreement of the [n-1/n] route:
     internal (not distributed) acceptance run, within 0.6 SE)."""
-    from engine.integration.time_domain import final_integral as FI
+    from daedalus.engine.integration.time_domain import final_integral as FI
     m = _product_model('dnl hard product drift')
     kw = dict(k=2, max_ell=1, external_fields=EXT, tau_grid=TAU, parallel=False,
               verbose=False)
@@ -223,7 +223,7 @@ def test_hard_delay_in_a_product_drift_form_converges_with_an_exact_tree(monkeyp
     for n in (4, 8):
         with warnings.catch_warnings(record=True) as ws:
             warnings.simplefilter('always')
-            r = compute_cumulants(m, delay={'order': n}, **kw)
+            r = compute_cumulants(m, delay={'estimate': False, 'order': n}, **kw)
         assert r['status'] == 'ok'
         assert r['delay']['approximant'] == 'pade' and r['delay']['tree'] == 'exact'
         assert not any('could not evaluate' in str(w.message) for w in ws)
@@ -234,7 +234,7 @@ def test_hard_delay_in_a_product_drift_form_converges_with_an_exact_tree(monkeyp
     monkeypatch.setattr(FI, 'DRESS_CONV_KERNELS', False)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        rp = compute_cumulants(m, delay={'order': 8}, **kw)
+        rp = compute_cumulants(m, delay={'estimate': False, 'order': 8}, **kw)
     assert rp['delay']['approximant'] == 'pade_proper'
     proper = [np.real(np.asarray(rp['C_tau_by_ell'][ell])) for ell in (0, 1)]
     np.testing.assert_array_equal(out[4][0], out[8][0])          # exact tree
@@ -284,7 +284,7 @@ def test_delayed_leg_operator_inside_exp_equals_the_voltage_form():
     # (slow: the spike-only one loop dresses every leg, ~75 s)
     kw = dict(k=2, max_ell=1, external_fields=[('dn', 1), ('dn', 1)],
               tau_grid=np.array([-4.0, 0.0, 0.5, 1.5, 6.0]), parallel=False, verbose=False,
-              delay={'order': 4})
+              delay={'estimate': False, 'order': 4})
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         v = compute_cumulants(_hawkes_voltage(), **kw)
@@ -303,7 +303,7 @@ def test_bare_delay_inside_exp_of_a_spike_field_is_refused_by_name():
     with warnings.catch_warnings(record=True) as ws:
         warnings.simplefilter('always')
         r = compute_cumulants(m, k=2, max_ell=1, external_fields=[('dn', 1), ('dn', 1)],
-                              tau_grid=TAU, parallel=False, verbose=False, delay={'order': 4})
+                              tau_grid=TAU, parallel=False, verbose=False, delay={'estimate': False, 'order': 4})
     assert r['status'] == 'incomplete'
     assert r['delay']['approximant'] == 'pade' and r['delay']['target_met'] is False
     assert r['delay']['cap'].startswith('refused') and 'delta' in r['delay']['cap']
@@ -360,7 +360,7 @@ def _spike_times_voltage(name, n_markov=None, n_pade=2):
     the Pade (n, n) delay as auxiliary linear fields (``n(t - d) -> c n +
     C z``, ``z' = A z + B n``; no kernel)."""
     from sage.all import SR, I
-    from api._realization import realize_kernel
+    from daedalus.api._realization import realize_kernel
     b = (TemporalModelBuilder(name).population('E', size=1)
          .physical_field('n', population='E').physical_field('v', population='E')
          .parameter('Em', default=[-1.0], indexed_by=['E'])
@@ -412,7 +412,7 @@ def test_delayed_spike_train_times_a_continuous_field_runs():
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         a = compute_cumulants(_spike_times_voltage('dnl spike x voltage'),
-                              delay={'order': 2, 'tree': 'pade'}, **kw)
+                              delay={'estimate': False, 'order': 2, 'tree': 'pade'}, **kw)
         b = compute_cumulants(_spike_times_voltage('dnl spike x voltage markov', n_markov=2),
                               **kw)
     assert a['status'] == b['status'] == 'ok'
@@ -426,8 +426,8 @@ def test_delayed_spike_train_times_a_continuous_field_runs():
 
 
 def test_bare_delays_on_delta_lines_is_per_kernel_and_field():
-    from api import analyze as an
-    from api.delay import bare_delays_on_delta_lines, bare_delay_kernels
+    from daedalus.api import analyze as an
+    from daedalus.api.delay import bare_delays_on_delta_lines, bare_delay_kernels
     q = an.Question(k=2, max_ell=1, external_fields=(('dn', 1), ('dn', 1)))
     got = {}
     for m in (_hawkes_spike_only(p=0.3, image='1', name='dnl d10 spike'),
@@ -449,7 +449,7 @@ def test_bare_delay_of_a_continuous_field_inside_exp_runs_in_a_spiking_model():
     equation as a delayed alpha filter), tree and one loop, same order."""
     kw = dict(k=2, max_ell=1, external_fields=[('dn', 1), ('dn', 1)],
               tau_grid=np.array([-4.0, 0.0, 0.5, 1.5, 6.0]), parallel=False, verbose=False,
-              delay={'order': 4, 'tree': 'pade'})
+              delay={'estimate': False, 'order': 4, 'tree': 'pade'})
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         a = compute_cumulants(_hawkes_delayed_voltage_leg(), **kw)
@@ -472,7 +472,7 @@ def test_bare_delay_of_a_spike_field_in_a_linear_term_runs():
         warnings.simplefilter('ignore')
         r = compute_cumulants(_linear_hawkes_bare_delay(), k=2, max_ell=1,
                               external_fields=[('dn', 1), ('dn', 1)], tau_grid=TAU,
-                              parallel=False, verbose=False, delay={'order': 4})
+                              parallel=False, verbose=False, delay={'estimate': False, 'order': 4})
     assert r['status'] == 'ok' and r['delay']['approximant'] == 'pade'
     assert r['delay']['cap'] is None or not str(r['delay']['cap']).startswith('refused')
     assert np.max(np.abs(np.asarray(r['C_tau_by_ell'][0]))) > 0
@@ -487,7 +487,7 @@ def test_delay_warnings_are_shown_under_sages_startup_filters(monkeypatch):
     import sys
     m = _hawkes_spike_only(p=0.3, image='1', name='dnl Hawkes bare delay in exp')
     kw = dict(k=2, max_ell=1, external_fields=[('dn', 1), ('dn', 1)],
-              tau_grid=TAU, parallel=False, verbose=False, delay={'order': 4})
+              tau_grid=TAU, parallel=False, verbose=False, delay={'estimate': False, 'order': 4})
     monkeypatch.setattr(sys, 'warnoptions', ['ignore'])
 
     def sage_like():

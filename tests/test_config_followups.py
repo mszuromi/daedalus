@@ -1,4 +1,4 @@
-"""Follow-ups of the YAML entry point (``api/config_run.py``), on top of ``test_config_run.py``.
+"""Follow-ups of the YAML entry point (``daedalus/api/config_run.py``), on top of ``test_config_run.py``.
 
 A  the ``daedalus`` console script (``[project.scripts] daedalus = "daedalus:main"``) and ``--dry-run`` printing the analyzer
    report table next to the resolved config (as YAML comments, so the output is still a valid config).
@@ -25,8 +25,8 @@ sys.path.insert(0, os.path.join(ROOT, 'notebooks'))
 
 import yaml  # noqa: E402
 import daedalus as dd  # noqa: E402
-from api import config_run  # noqa: E402
-from api.config_run import ConfigError, load_config, run_config  # noqa: E402
+from daedalus.api import config_run  # noqa: E402
+from daedalus.api.config_run import ConfigError, load_config, run_config  # noqa: E402
 
 
 def _write(tmp_path, text, name='cfg.yaml'):
@@ -71,7 +71,7 @@ def test_a_main_handles_run_and_exit_status(tmp_path, capsys):
 def test_a_dry_run_prints_the_resolved_config_and_the_report_table(tmp_path, monkeypatch, capsys):
     def boom(*a, **kw):
         raise AssertionError('--dry-run must not compute')
-    import api
+    import daedalus.api as api
     monkeypatch.setattr(api, 'compute_cumulants', boom)
     path = _write(tmp_path, "model: ou_quartic\nparameters: {eps: 0.5}\nquestion: {k: 2, max_ell: 1}\n")
     dd.main(['run', path, '--dry-run'])
@@ -277,7 +277,7 @@ def test_c_spatial_points_k3_matches_direct(tmp_path):
 
 
 TEMPORAL_K3 = '''\
-from api.model import TemporalModelBuilder
+from daedalus.api.model import TemporalModelBuilder
 
 
 def build():
@@ -289,7 +289,7 @@ def build():
             .parameter('c', default=1.0, domain='positive')
             .parameter('D', default=0.5, domain='positive')
             .set_action_text('sum(xt[i]*((Dt+mu)*x[i] - b*x[i]^2 - c) - D*xt[i]^2 for i in pop)')
-            .equation(lhs='(Dt+mu)*x[i]', rhs='b*x[i]^2 + c', population='pop')
+            .mf_residual(lhs='(Dt+mu)*x[i]', rhs='b*x[i]^2 + c', population='pop')
             .stability_analysis(True)
             .build())
 '''
@@ -349,8 +349,8 @@ question:
 
 
 def _python_sde():
-    from api.noise import Gaussian
-    from api.sde import SDE
+    from daedalus.api.noise import Gaussian
+    from daedalus.api.sde import SDE
     s = SDE('OU quartic inline')
     s.parameter('mu', default=1.0, domain='positive')
     s.parameter('eps', default=0.02, domain='positive')
@@ -382,7 +382,7 @@ def test_d_inline_sde_expressions_may_be_numbers_and_unsupported_keys_are_errors
     num = load_config(_write(tmp_path, eq.replace('"-eps*x^3 + 0"', '0'), 'n.yaml'))[0]
     assert num['sde']['equations']['x']['rhs'] == '0'
     _bad(tmp_path, SDE_CFG.replace('eps: {default: 0.02, domain: positive}',
-                                   'eps: {default: 0.02, indexed: true}'), 5, "unknown key 'indexed'")
+                                   'eps: {default: 0.02, indexd: true}'), 5, "unknown key 'indexd'")
 
 
 def test_d_inline_sde_dry_run_and_other_noise_types(tmp_path, capsys):
@@ -402,7 +402,7 @@ def test_d_inline_sde_dry_run_and_other_noise_types(tmp_path, capsys):
     ('no noise', SDE_CFG.replace('  noise:\n    xi: {type: Gaussian, var: "2*D", couples: {x: 1}}\n', ''), 2,
      "'sde' needs 'noise'"),
     ('bad noise type', SDE_CFG.replace('type: Gaussian', 'type: Gausian'), 10, "'type' must be one of"),
-    ('no couples', SDE_CFG.replace(', couples: {x: 1}', ''), 10, "'couples' must be a mapping"),
+    ('no couples', SDE_CFG.replace(', couples: {x: 1}', ''), 10, "'into' must be a mapping"),
     ('undeclared field in drift', SDE_CFG.replace('drift: {x: "-mu*x - eps*x^3"}', 'drift: {x: "-mu*x - eps*y^3"}'), 8,
      'y'),
     ('drift for an undeclared field', SDE_CFG.replace('drift: {x: ', 'drift: {z: '), 8, "declare the field first"),
@@ -410,7 +410,7 @@ def test_d_inline_sde_dry_run_and_other_noise_types(tmp_path, capsys):
                                      'xi: {type: CompoundPoisson, rate: 2, jump: {type: Gaussian, mu: 1}, couples: {x: 1}}'),
      10, 'jump law type must be one of'),
     ('bad interpretation', SDE_CFG.replace('  stability_analysis: true\n', '  interpretation: strat\n'), 11,
-     'sde.interpretation must be ito or stratonovich'),
+     'sde.interpretation must be ito, stratonovich or marcus'),
 ])
 def test_d_inline_sde_errors_have_lines(tmp_path, label, text, line, fragment):
     _bad(tmp_path, text, line, fragment)

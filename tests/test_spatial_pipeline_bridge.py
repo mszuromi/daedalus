@@ -2,7 +2,7 @@
 tests/test_spatial_pipeline_bridge.py
 =====================================
 Stage A production — the "symbolic-in-q bridge"
-(``engine.integration.spatial.pipeline_bridge``).
+(``daedalus.engine.integration.spatial.pipeline_bridge``).
 
 These tests pin the bridge that routes a Tier-1 spatial model THROUGH the
 shared diagram pipeline (``compute_poles_and_residues`` +
@@ -36,18 +36,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from sage.all import SR
 
-from engine.core.field_theory import FieldTheory
-from api._propagator import build_propagator
-from engine.integration.spatial.spatial_correlator import (
+from daedalus.engine.core.field_theory import FieldTheory
+from daedalus.api._propagator import build_propagator
+from daedalus.engine.integration.spatial.spatial_correlator import (
     compute_spatial_correlator_tree,
 )
-from engine.integration.spatial.pipeline_bridge import (
+from daedalus.engine.integration.spatial.pipeline_bridge import (
     compute_spatial_correlator_via_pipeline,
 )
-from api.model import ModelBuilder
-from api import compute_cumulants
+from daedalus.api.model import ModelBuilder
+from daedalus.api import compute_cumulants
 
-_MODEL_DIR = os.path.join(os.path.dirname(__file__), '..', 'models')
+_MODEL_DIR = os.path.join(os.path.dirname(__file__), '..', 'daedalus', 'models')
 _EXT = [('dphi', 1), ('dphi', 1)]
 _TAUS = np.array([0.0, 0.5, 1.0])
 _XS = np.array([0.0, 1.0, 2.0])
@@ -137,8 +137,8 @@ def _two_field_model():
             'phit*((Dt+mu1-D1*Laplacian)*phi) '
             '+ psit*((Dt+mu2-D2*Laplacian)*psi) '
             '- T1*phit^2 - T2*psit^2')
-        .equation(lhs='(Dt+mu1-D1*Laplacian)*phi', rhs='0')
-        .equation(lhs='(Dt+mu2-D2*Laplacian)*psi', rhs='0')
+        .mf_residual(lhs='(Dt+mu1-D1*Laplacian)*phi', rhs='0')
+        .mf_residual(lhs='(Dt+mu2-D2*Laplacian)*psi', rhs='0')
         .boundary('infinite').initial('stationary').build())
 
 
@@ -188,8 +188,8 @@ def test_bridge_coupled_scalar_diffusion_supported():
             'phit*((Dt+mu-D*Laplacian)*phi + g*psi) '
             '+ psit*((Dt+mu-D*Laplacian)*psi + g*phi) '
             '- T*phit^2 - T*psit^2')
-        .equation(lhs='(Dt+mu-D*Laplacian)*phi', rhs='-g*psi')
-        .equation(lhs='(Dt+mu-D*Laplacian)*psi', rhs='-g*phi')
+        .mf_residual(lhs='(Dt+mu-D*Laplacian)*phi', rhs='-g*psi')
+        .mf_residual(lhs='(Dt+mu-D*Laplacian)*psi', rhs='-g*phi')
         .boundary('infinite').initial('stationary').build())
     ft = FieldTheory(model, taylor_order=2)
     ft.expand()
@@ -220,8 +220,8 @@ def test_bridge_coupled_unequal_diffusion_raises_clean():
             'phit*((Dt+mu-D1*Laplacian)*phi + g*psi) '
             '+ psit*((Dt+mu-D2*Laplacian)*psi + g*phi) '
             '- T*phit^2 - T*psit^2')
-        .equation(lhs='(Dt+mu-D1*Laplacian)*phi', rhs='-g*psi')
-        .equation(lhs='(Dt+mu-D2*Laplacian)*psi', rhs='-g*phi')
+        .mf_residual(lhs='(Dt+mu-D1*Laplacian)*phi', rhs='-g*psi')
+        .mf_residual(lhs='(Dt+mu-D2*Laplacian)*psi', rhs='-g*phi')
         .boundary('infinite').initial('stationary').build())
     ft = FieldTheory(model, taylor_order=2)
     ft.expand()
@@ -242,7 +242,7 @@ def test_generic_rd_full_diagram_1loop():
     to ~1e-4 in tests, and the φ̃φ³ tadpole == the −0.0375 oracle; this end-to-end
     test just checks the φ̃φ² path runs and is sane — the multi-vertex tadpole's
     magnitude is left to the simulator.)"""
-    from engine.integration.spatial.pipeline_bridge import (
+    from daedalus.engine.integration.spatial.pipeline_bridge import (
         compute_spatial_correlator_generic,
     )
     g_true = 0.35
@@ -272,11 +272,11 @@ def test_bubble_loop_form_factor_extraction():
     and F = q⁴ (Σ_K: both vertices external) — matching the hand derivation;
     an empty chain gives 1 (the plain bubble)."""
     import sympy as sp
-    from engine.core.vertices import extract_vertex_types, extract_source_types
-    from engine.diagrams.symmetry import classify_coefficient_factors
-    from api._diagrams import enumerate_unique_diagrams
-    from engine.diagrams.type_assignment import build_field_index_map
-    from engine.integration.spatial.pipeline_bridge import (
+    from daedalus.engine.core.vertices import extract_vertex_types, extract_source_types
+    from daedalus.engine.diagrams.symmetry import classify_coefficient_factors
+    from daedalus.api._diagrams import enumerate_unique_diagrams
+    from daedalus.engine.diagrams.type_assignment import build_field_index_map
+    from daedalus.engine.integration.spatial.pipeline_bridge import (
         bubble_loop_form_factor, _diagram_is_bubble)
 
     model = _load('reaction_diffusion_quadratic_1d')
@@ -312,10 +312,10 @@ def test_diagram_classification_bubble_vs_tadpole():
     """``_diagram_is_bubble`` (q·ℓ cross-term) + ``_prefactor_is_live`` (φ*²
     dead at φ*=0) correctly separate the φ̃φ² LIVE bubbles from the φ²-tadpole,
     and mark a φ⁴ model's φ*²-bubbles DEAD at φ*=0 (→ the tadpole path)."""
-    from engine.integration.spatial.pipeline_bridge import (
+    from daedalus.engine.integration.spatial.pipeline_bridge import (
         build_pipeline_records, _legs_to_phys_idx, _live_bubbles,
     )
-    from engine.diagrams.type_assignment import build_field_index_map
+    from daedalus.engine.diagrams.type_assignment import build_field_index_map
     # reaction-diffusion: 2 LIVE bubbles (16/8 T²g²) + 1 tadpole
     model = _load('reaction_diffusion_quadratic_1d')
     ft = FieldTheory(model, taylor_order=3); ft.expand()

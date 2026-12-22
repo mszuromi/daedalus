@@ -1,7 +1,7 @@
 """
 tests/test_c0_output.py
 =======================
-C0 output (state-space stage S4, ``api/me_output.py``): the smooth part of a
+C0 output (state-space stage S4, ``daedalus/api/me_output.py``): the smooth part of a
 computed cumulant as matrix-exponential triples ``C(τ) = c e^{G|τ|} x0`` per
 loop order and side, the mode list derived from them, kernel pairings and
 the spectrum by resolvents, and the k >= 3 slices.
@@ -34,13 +34,13 @@ HERE = os.path.dirname(__file__)
 sys.path.insert(0, os.path.join(HERE, '..'))
 
 import daedalus as dd                                                # noqa: E402
-from api import compute_cumulants                                    # noqa: E402
-from api import me_output as ME                                      # noqa: E402
-from api import symbolic_out as so                                   # noqa: E402
-from api.cumulant import Cumulant                                    # noqa: E402
-from api.noise import Gaussian, Poisson                              # noqa: E402
-from api.sde import SDE                                              # noqa: E402
-import engine.integration.time_domain.statespace as SS               # noqa: E402
+from daedalus.api import compute_cumulants                                    # noqa: E402
+from daedalus.api import me_output as ME                                      # noqa: E402
+from daedalus.api import symbolic_out as so                                   # noqa: E402
+from daedalus.api.cumulant import Cumulant                                    # noqa: E402
+from daedalus.api.noise import Gaussian, Poisson                              # noqa: E402
+from daedalus.api.sde import SDE                                              # noqa: E402
+import daedalus.engine.integration.time_domain.statespace as SS               # noqa: E402
 
 TAUS = np.linspace(-5.0, 5.0, 201)
 TT = TAUS.copy()     # C_tau's τ = 0 point: the exact Itô left limit (the triple's at_zero='-')
@@ -252,7 +252,7 @@ def ouq():
 
 
 def _kernels():
-    K = so.Kernel
+    K = so.PairingKernel
     return {
         'two_sided': K.two_sided_exponential(1.0, 0.7, -0.5, 1.3),
         'poly_exp': (K.exponential(1.0, -0.8, 'positive', power=2)
@@ -285,7 +285,7 @@ def test_rational_kernel_equals_its_partial_fractions(ouq):
     """L(s) = (s + 0.5)/((s + 1)(s + 2)) = -0.5 e^{-s} + 1.5 e^{-2s}."""
     _res, c = ouq
     r = c.integrate_against(ME.RationalKernel([1.0, 0.5], [1.0, 3.0, 2.0]))
-    K = so.Kernel
+    K = so.PairingKernel
     pf = (K.exponential(-0.5, -1.0, 'positive')
           + K.exponential(1.5, -2.0, 'positive'))
     assert abs(r.value - c.integrate_against(pf).value) <= 1e-14
@@ -295,7 +295,7 @@ def test_contact_rule_with_a_jump_at_zero(hawkes):
     res, c = hawkes
     assert c.deltas and c.me is not None and c.me.complete
     w0 = sum(d.weight for d in c.deltas if d.location == 0.0)
-    L = so.Kernel.two_sided_exponential(1.0, 0.7, -0.5, 1.3)  # L(0±) = 1, -0.5
+    L = so.PairingKernel.two_sided_exponential(1.0, 0.7, -0.5, 1.3)  # L(0±) = 1, -0.5
     with pytest.raises(ValueError, match='contact'):
         c.integrate_against(L)
     ex = c.integrate_against(L, contact='mid')
@@ -306,7 +306,7 @@ def test_contact_rule_with_a_jump_at_zero(hawkes):
         p = c.integrate_against(L, contact=rule)
         assert abs(p.value - (ex.smooth + w0 * l0)) <= 1e-14
     # a continuous kernel needs no rule
-    Lc = so.Kernel.two_sided_exponential(1.0, 0.7, 1.0, 1.3)
+    Lc = so.PairingKernel.two_sided_exponential(1.0, 0.7, 1.0, 1.3)
     p = c.integrate_against(Lc)
     assert abs(p.contact - w0) <= 1e-14
 
@@ -386,6 +386,22 @@ def test_k3_slices_equal_dd_run(ext):
                        if (lo, hi) in md)
 
 
+def test_k3_slice_at_the_nominal_lags_equals_dd_run():
+    """``slice_me`` called at the nominal lag grid (the swept leg at 0 meets
+    a pinned leg at 0) agrees with ``dd.run``'s slice: both take the exact tie
+    (they differed by 3e-7 when the pinned legs were nudged by 1e-6)."""
+    model = SSM.oscillator_red_noise()
+    cfg = dd.Config(k=3, max_ell=1, tau_grid=(-3, 3, 21),
+                    external_fields=[('p', 1), ('q', 1), ('z', 1)])
+    res = dd.run(model, cfg)
+    tg = np.asarray(res['tau_grid'], float)
+    assert 0.0 in tg
+    for j in (1, 2):
+        sm = ME.slice_me(res, j)
+        for ell, ref in res['C_tau_slices_by_ell'][j].items():
+            assert _rel(sm(tg, ell=ell), ref) <= 1e-13
+
+
 def test_pole_engine_is_never_silent(monkeypatch):
     monkeypatch.setenv(SS.ENGINE_ENV, 'poles')
     res = _cc(dd.load_model('ou_quartic')[0], [('dx', 1)] * 2, 1,
@@ -403,7 +419,7 @@ def test_pole_engine_is_never_silent(monkeypatch):
 
 
 def test_loaded_file_has_no_triples(tmp_path):
-    from api import save_npz, load_npz
+    from daedalus.api import save_npz, load_npz
     res = _cc(dd.load_model('ou_quartic')[0], [('dx', 1)] * 2, 0,
               taus=np.linspace(-3, 3, 7))
     p = save_npz(res, str(tmp_path / 'r.npz'))
@@ -420,7 +436,7 @@ def test_dd_exports():
                  'CumulantME', 'RationalKernel', 'MEUnavailable',
                  'MEFallbackWarning', 'MEConditioningWarning', 'slice_me'):
         assert getattr(dd, name) is not None, name
-    assert dd.Kernel is so.Kernel and dd.tree_modes is so.tree_modes
+    assert dd.PairingKernel is so.PairingKernel and dd.tree_modes is so.tree_modes
 
 
 def test_generic_reference_retry_never_flips_the_split():

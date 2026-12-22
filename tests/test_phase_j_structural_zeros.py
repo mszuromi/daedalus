@@ -68,7 +68,7 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__),
                                                 '..')))
 
-import engine.integration.time_domain.final_integral as FI       # noqa: E402
+import daedalus.engine.integration.time_domain.final_integral as FI       # noqa: E402
 
 VARIANTS = ('plan', 'noplan')
 
@@ -406,7 +406,7 @@ def test_forced_delta_edges_need_an_omega_free_g_ft_entry():
 def _td(edges, leaves, internal, prediagram=None):
     """A TypedDiagram on ``edges`` = {(u, v): entry letter}."""
     from sage.all import DiGraph
-    from engine.diagrams.type_assignment import TypedDiagram
+    from daedalus.engine.diagrams.type_assignment import TypedDiagram
     if prediagram is None:
         D = DiGraph(multiedges=True)
         D.add_vertices(sorted(set(leaves) | set(internal)))
@@ -671,15 +671,15 @@ def ld_model(private_cwd):
 
 
 def _run(model, *, k, points=None, tau=None, max_ell=1,
-         params=None, fields=None):
-    from api import compute_cumulants
+         params=None, fields=None, **kw):
+    from daedalus.api import compute_cumulants
     FI._reset_runtime_counters()
     res = compute_cumulants(
         model, k=k, max_ell=max_ell,
         external_fields=fields or ([('n', 1), ('n', 2), ('n', 1)][:k]),
         parameters=params or _LD_ONE_WAY,
         tau_grid=np.array(tau if tau is not None else [0.0]),
-        use_cache=True, parallel=False, verbose=False)
+        use_cache=True, parallel=False, verbose=False, **kw)
     if points is None:
         vals = {ell: np.asarray(a, dtype=complex)
                 for ell, a in res['C_tau_by_ell'].items()}
@@ -732,10 +732,18 @@ def test_public_one_way_linear_delta_k2(ld_model):
 
 
 def test_public_one_way_linear_delta_k3(ld_model):
-    on, c_on = _run(ld_model, k=3, points=K3_POINTS, max_ell=0)
+    # every diagram typed: the subsets this rule skips are counted
+    on, c_on = _run(ld_model, k=3, points=K3_POINTS, max_ell=0,
+                    prune_zero_vertices=False)
     assert np.any(on[0] != 0)
     # 31 of the 33 k=3 tree subsets keep a pure-δ edge smooth
     assert c_on['forced_delta_pruned'] == 31
+    # the default run never types an edge on an entry that is exactly 0
+    # (no smooth part, no δ part): fewer subsets to skip, the same values
+    pruned, c_pr = _run(ld_model, k=3, points=K3_POINTS, max_ell=0)
+    assert c_pr['forced_delta_pruned'] < 31
+    assert all(np.asarray(pruned[e]).tobytes() == np.asarray(on[e]).tobytes()
+               for e in on)
 
 
 # Every coupling 0: two independent constant-rate spike trains.  The
@@ -765,7 +773,7 @@ def test_public_massless_spatial_mode_raises_the_named_error(tmp_path):
     builder drops as non-retarded, so the pole list is empty although the
     propagator 1/(−iω) has a smooth part.  Phase J raises
     ``PoleFreePropagatorError`` (before M2a: a bare IndexError)."""
-    from api import compute_cumulants
+    from daedalus.api import compute_cumulants
     from tests.tools import phase_j_zoo_baseline as Z
     e = next(x for x in Z.ZOO
              if x['name'] == 'spatial-edwards_wilkinson_1d-massless-l0')
@@ -830,14 +838,22 @@ def test_public_spike_reset_one_way_unchanged(spike_dir, cfg):
     with _in_dir(spike_dir):
         model = dd.load_model(_SPIKE)[0]
         # warm-up: a build from a fresh cache and one loaded from it can
-        # differ at rounding level (plan §4.4), so compare two warm builds
+        # differ at rounding level (plan §4.4), so compare two warm builds.
+        # Every diagram typed: the subsets this rule skips are counted.
+        _run(model, prune_zero_vertices=False, **kw)
+        on, c_on = _run(model, prune_zero_vertices=False, **kw)
+        again, _c = _run(model, prune_zero_vertices=False, **kw)
+        # the default run never types an edge on an entry that is exactly 0
+        # (here the entries from population 1 into population 2): no more
+        # subsets to skip, the same values
         _run(model, **kw)
-        on, c_on = _run(model, **kw)
-        again, _c = _run(model, **kw)
+        pruned, c_pr = _run(model, **kw)
     _assert_bit_identical(on, again)
     _frozen_close(f"spike_{'k3_tree' if cfg['k'] == 3 else 'k2_ell1'}|", on)
     assert any(np.any(v != 0) for v in on.values())
     assert c_on['forced_delta_pruned'] > 0
+    assert c_pr['forced_delta_pruned'] <= c_on['forced_delta_pruned']
+    _assert_bit_identical(pruned, on)
 
 
 # (G: the A/B against the pre-M2a engine of git revision 8aad964, flag on,

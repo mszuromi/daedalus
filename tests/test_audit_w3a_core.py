@@ -27,10 +27,10 @@ sys.path.insert(0, os.path.abspath(
     os.path.join(os.path.dirname(__file__), '..')))
 
 import daedalus as dd                                               # noqa: E402
-from api.compute import (compute_cumulants, PhaseJIncompleteError,  # noqa: E402
+from daedalus.api.compute import (compute_cumulants, PhaseJIncompleteError,  # noqa: E402
                          PhaseJIncompleteWarning)
-from api.noise import Gaussian                                      # noqa: E402
-from api.sde import SDE, SDEError                                   # noqa: E402
+from daedalus.api.noise import Gaussian                                      # noqa: E402
+from daedalus.api.sde import SDE, SDEError                                   # noqa: E402
 
 
 # ── models ───────────────────────────────────────────────────────────────────
@@ -64,7 +64,7 @@ def _ou():
 def _double_well():
     # dx = (x - 0.1 x^3) dt + noise (mu = -1): stable roots -sqrt(10),
     # +sqrt(10), the unstable root 0 rejected by the stability analysis
-    from api.model import TemporalModelBuilder
+    from daedalus.api.model import TemporalModelBuilder
     return (TemporalModelBuilder('w3a double well')
             .population('pop', size=1)
             .physical_field('x', population='pop', domain='real')
@@ -73,7 +73,7 @@ def _double_well():
             .parameter('D', default=0.1, domain='positive')
             .set_action_text('sum(xt[i]*((Dt+mu)*x[i] + eps*x[i]^3) '
                              '- D*xt[i]^2 for i in pop)')
-            .equation(lhs='(Dt+mu)*x[i]', rhs='-eps*x[i]^3', population='pop')
+            .mf_residual(lhs='(Dt+mu)*x[i]', rhs='-eps*x[i]^3', population='pop')
             .stability_analysis(True).build())
 
 
@@ -325,7 +325,8 @@ def test_sde_refuses_a_parameter_declared_twice():
 def test_k3_slice_failure_marks_incomplete_and_warns(monkeypatch):
     def boom(*a, **kw):
         raise RuntimeError('slice evaluation failed')
-    monkeypatch.setattr(dd, '_kpoint_slice_times', boom)
+    monkeypatch.setattr(dd, '_kpoint_slice_times', boom)     # DAEDALUS_TAU0=nudge
+    monkeypatch.setattr(dd, '_kpoint_slice_point', boom)     # the default, exact
     cfg = dict(k=3, max_ell=0, tau_grid=[0.0, 1.0],
                external_fields=[('x', 1)] * 3)
     with pytest.warns(PhaseJIncompleteWarning, match='slices'):
@@ -340,6 +341,7 @@ def test_k3_moment_after_a_slice_failure_is_none(monkeypatch):
     def boom(*a, **kw):
         raise RuntimeError('slice evaluation failed')
     monkeypatch.setattr(dd, '_kpoint_slice_times', boom)
+    monkeypatch.setattr(dd, '_kpoint_slice_point', boom)
     with pytest.warns(PhaseJIncompleteWarning, match='slices'):
         r = dd.run(_ou(), dd.Config(k=3, max_ell=0, tau_grid=[0.0, 1.0],
                                     external_fields=[('x', 1)] * 3,
@@ -348,6 +350,9 @@ def test_k3_moment_after_a_slice_failure_is_none(monkeypatch):
 
 
 def test_k3_full_grid_failure_keeps_the_slices(monkeypatch):
+    # the failure is injected through the nudge placement's helper (the
+    # exact full grid uses the nominal times and has no helper to patch)
+    monkeypatch.setenv('DAEDALUS_TAU0', 'nudge')
     real = dd._kpoint_pinned_time
 
     def boom(*a, **kw):                 # used by the full grid only

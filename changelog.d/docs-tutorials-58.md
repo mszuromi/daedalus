@@ -1,6 +1,6 @@
-#### Added: tutorial series and a new front page (item 58)
+#### Added: tutorial series and a new front page
 
-Documentation only; no code or number changes.
+Documentation and its tests only; no library code or number changes.
 
 - **`notebooks/tutorials/`**: eight executed notebooks that build every model with the SDE / point-process front end
   (00 quick start, 01 the SDE front end, 02 the noise library with a live table of every source, jump law and

@@ -18,14 +18,14 @@ import pytest
 pytest.importorskip('sage.all')
 
 import daedalus as dd                                            # noqa: E402
-import engine.fork_safety as fs                                  # noqa: E402
-from api.compute import compute_cumulants                        # noqa: E402
-from engine.integration.time_domain import final_integral as FI  # noqa: E402
-from engine.integration.time_domain import pipeline as P         # noqa: E402
+import daedalus.engine.fork_safety as fs                                  # noqa: E402
+from daedalus.api.compute import compute_cumulants                        # noqa: E402
+from daedalus.engine.integration.time_domain import final_integral as FI  # noqa: E402
+from daedalus.engine.integration.time_domain import pipeline as P         # noqa: E402
 
 LINUX_FORK_ONLY = pytest.mark.skipif(
     sys.platform == 'darwin',
-    reason='macOS never forks (engine.fork_safety); Linux CI covers fork')
+    reason='macOS never forks (daedalus.engine.fork_safety); Linux CI covers fork')
 
 POINTS = [(0.0, t) for t in (-2.31, -0.7, 0.0, 0.43, 1.9, 3.3)]
 
@@ -33,13 +33,25 @@ POINTS = [(0.0, t) for t in (-2.31, -0.7, 0.0, 0.43, 1.9, 3.3)]
 @pytest.fixture(scope='module')
 def td():
     """ou_quartic k=2 to two loops: several diagrams, all on the state-space
-    route (the default engine)."""
+    route (the default engine).
+
+    The saddle is 0 here, so most two-loop diagrams are exactly 0 and a
+    normal run never builds them (``prune_zero_vertices``) or drops them
+    before Phase J (``saddle_zero_filter``), leaving too few for the spawn
+    path.  The fixture turns both off: every
+    diagram then reaches Phase J and the batch has enough of them."""
     model, _ = dd.load_model('ou_quartic')
-    res = compute_cumulants(model, k=2, max_ell=2,
-                            external_fields=[('dx', 1), ('dx', 1)],
-                            parameters={'mu': 1.0, 'eps': 0.02, 'D': 1.0},
-                            tau_grid=[0.0, 0.5], parallel=False,
-                            use_cache=False, verbose=False)
+    saved = FI.saddle_zero_filter
+    FI.saddle_zero_filter = lambda *a, **k: None
+    try:
+        res = compute_cumulants(model, k=2, max_ell=2,
+                                external_fields=[('dx', 1), ('dx', 1)],
+                                parameters={'mu': 1.0, 'eps': 0.02, 'D': 1.0},
+                                tau_grid=[0.0, 0.5], parallel=False,
+                                use_cache=False, verbose=False,
+                                prune_zero_vertices=False)
+    finally:
+        FI.saddle_zero_filter = saved
     tds = [t for _, t in sorted(res['phase_j_by_ell'].items()) if t]
     td = max(tds, key=lambda t: sum(1 for g in t['groups']
                                     if g.get('contribution') is not None))
@@ -143,7 +155,7 @@ def test_kill_switch_and_unknown_method(td, every_diagram_threads,
 
 
 def test_switch_on_scope_stays_serial(td, every_diagram_threads):
-    from engine.integration.time_domain import statespace as SS
+    from daedalus.engine.integration.time_domain import statespace as SS
     fns = [g['contribution'] for g in td['groups'] if g.get('contribution')]
     with SS.switch_on_scope(-5.0):
         assert P._fan_out(fns, POINTS, True, 4, 'threads') is None
@@ -191,14 +203,47 @@ def test_fork_bit_identical_and_counters_returned(td, n_workers, monkeypatch):
     assert FI._RUNTIME_COUNTERS.get('ss_evals', 0) - snap == n_serial
 
 
-# ── S2: spawned Sage-free workers (engine.spawn_pool) ──────────────────────
+# ── Linux: the automatic method never forks ────────────────────────────────
+
+def test_automatic_method_spawns_where_fork_is_allowed(td, monkeypatch):
+    """With fork allowed (Linux; simulated by ``_fork_unsafe -> False``) the
+    automatic method does not fork: it takes spawned workers when the batch
+    predicts enough work, and the values are those of the serial batch."""
+    monkeypatch.delenv('DAEDALUS_PARALLEL', raising=False)
+    monkeypatch.delenv(P.SPAWN_KERNEL_ENV, raising=False)
+    monkeypatch.setattr(P, '_fork_unsafe', lambda start_method: False)
+    monkeypatch.setattr(P, 'SPAWN_MIN_SECONDS', 0.0)
+
+    def boom(*a, **k):
+        raise AssertionError('forked by the automatic method')
+    monkeypatch.setattr(P, '_fork_fan_out', boom)
+    pts = [(0.0, t) for t in (-0.9, 0.31, 1.7)]
+    serial = td['total_C_batch'](pts, parallel=False)
+    before = FI._RUNTIME_COUNTERS.get('parallel_spawn_batches', 0)
+    got = td['total_C_batch'](pts, parallel=True, n_workers=2)
+    assert _bytes(got) == _bytes(serial)
+    assert FI._RUNTIME_COUNTERS.get('parallel_spawn_batches', 0) == before + 1
+
+
+def test_explicit_fork_is_still_forked_where_allowed(td, monkeypatch):
+    monkeypatch.delenv('DAEDALUS_PARALLEL', raising=False)
+    monkeypatch.setattr(P, '_fork_unsafe', lambda start_method: False)
+    called = []
+    monkeypatch.setattr(P, '_fork_fan_out',
+                        lambda fns, tl, n_w: called.append(n_w))   # None: serial
+    fns = [g['contribution'] for g in td['groups'] if g.get('contribution')]
+    assert P._fan_out(fns, POINTS, True, 2, 'fork') is None
+    assert called == [2]
+
+
+# ── S2: spawned Sage-free workers (daedalus.engine.spawn_pool) ──────────────────────
 
 def test_payload_values_in_process_equal_the_contribution(td):
     """The numeric task a worker receives gives the contribution's bytes
     (same diagram_sum, same subset evaluation) -- checked in this process,
     after a pickle round trip of the payload."""
     import pickle
-    from engine.integration.time_domain import statespace as SS
+    from daedalus.engine.integration.time_domain import statespace as SS
     fns = [g['contribution'] for g in td['groups'] if g.get('contribution')]
     for fn in fns[:6]:
         pl = SS.diagram_payload(fn)
@@ -222,7 +267,7 @@ def test_spawn_bit_identical_counters_merged_no_sage(td, n_workers,
     serial = td['total_C_batch'](pts, parallel=False)
     d_serial = {k: v - a.get(k, 0) for k, v in ints().items()
                 if v - a.get(k, 0) and not k.startswith('parallel_')}
-    from engine import spawn_pool as SP
+    from daedalus.engine import spawn_pool as SP
     seen = []
     real_map = SP.SpawnPool.map
 
@@ -247,8 +292,8 @@ def test_spawn_refused_or_lost_diagrams_are_evaluated_here(td, monkeypatch):
     """A diagram a worker cannot evaluate (here: a NaN prefactor, refused
     as non-finite), and every task of a worker that died, come back as
     'lost'; the batch evaluates them in this process."""
-    from engine import spawn_pool as SP
-    from engine.integration.time_domain import statespace as SS
+    from daedalus.engine import spawn_pool as SP
+    from daedalus.engine.integration.time_domain import statespace as SS
     allf = [g['contribution'] for g in td['groups'] if g.get('contribution')]
     # diagrams with an evaluable subset (some have none: value 0)
     fns = [f for f in allf
@@ -274,7 +319,7 @@ def test_spawn_refused_or_lost_diagrams_are_evaluated_here(td, monkeypatch):
 
 
 def test_spawn_pool_close_leaves_no_process():
-    from engine import spawn_pool as SP
+    from daedalus.engine import spawn_pool as SP
     pool = SP.SpawnPool(2, {})
     procs = [w.proc for w in pool.workers]
     pool.close()
@@ -288,7 +333,8 @@ def test_spawn_is_opt_in_inside_a_kernel(monkeypatch):
     monkeypatch.setitem(sys.modules, 'IPython', types.SimpleNamespace(
         get_ipython=lambda: None))
     assert P._spawn_allowed(None, fork_ok=False) is True       # a script
-    assert P._spawn_allowed(None, fork_ok=True) is False       # Linux: fork
+    assert P._spawn_allowed(None, fork_ok=False) is True       # Linux too: no automatic fork
+    assert P._spawn_allowed(None, fork_ok=True) is False       # an explicit, allowed fork
     monkeypatch.setitem(sys.modules, 'ipykernel', types.ModuleType('ipykernel'))
     assert P._spawn_allowed(None, fork_ok=False) is False      # a kernel
     assert P._spawn_allowed('spawn', fork_ok=False) is True    # explicit
@@ -299,7 +345,7 @@ def test_spawn_is_opt_in_inside_a_kernel(monkeypatch):
 def test_auto_spawn_needs_enough_predicted_work(td, monkeypatch):
     """Automatic mode times a sample here; below ``SPAWN_MIN_SECONDS`` no
     worker starts and every diagram is evaluated here."""
-    from engine import spawn_pool as SP
+    from daedalus.engine import spawn_pool as SP
 
     def boom(*a, **k):
         raise AssertionError('a worker pool started')
@@ -313,10 +359,10 @@ def test_auto_spawn_needs_enough_predicted_work(td, monkeypatch):
     assert _bytes(vals) == _bytes(want)
 
 
-# ── S4: per-worker memory caps (engine.worker_budget) ──────────────────────
+# ── S4: per-worker memory caps (daedalus.engine.worker_budget) ──────────────────────
 
 def test_workers_that_fit_and_share(monkeypatch):
-    from engine import worker_budget as WB
+    from daedalus.engine import worker_budget as WB
     monkeypatch.setattr(WB, 'budget_left', lambda: (None, 'off'))
     assert WB.workers_that_fit(6, 10**9) == (6, None)
     monkeypatch.setattr(WB, 'budget_left', lambda: (10 * 2**20, 'test'))
@@ -329,7 +375,7 @@ def test_workers_that_fit_and_share(monkeypatch):
 
 
 def test_footprint_watch_reports_each_worker_once(monkeypatch):
-    from engine import worker_budget as WB
+    from daedalus.engine import worker_budget as WB
     sizes = {11: 5, 12: 50, 13: 70}
     monkeypatch.setattr(WB, 'pid_footprint_bytes', lambda pid: sizes[pid])
     hits = []
@@ -342,8 +388,8 @@ def test_footprint_watch_reports_each_worker_once(monkeypatch):
 
 
 def test_spawn_workers_that_do_not_fit_run_serially(td, monkeypatch):
-    from engine import spawn_pool as SP
-    from engine import worker_budget as WB
+    from daedalus.engine import spawn_pool as SP
+    from daedalus.engine import worker_budget as WB
 
     def boom(*a, **k):
         raise AssertionError('a worker pool started')
@@ -360,7 +406,7 @@ def test_spawn_worker_over_its_share_is_killed_and_redone_here(td,
     """A share far below any worker's footprint: the watch kills workers as
     they run; whatever they had not returned is evaluated here.  The batch
     is still the serial bytes."""
-    from engine import worker_budget as WB
+    from daedalus.engine import worker_budget as WB
     monkeypatch.setattr(WB, 'POLL_SECONDS', 0.01)
     monkeypatch.setattr(WB, 'workers_that_fit',
                         lambda n, per, counter=None: (2, 1))
@@ -374,7 +420,7 @@ def test_spawn_worker_over_its_share_is_killed_and_redone_here(td,
 @LINUX_FORK_ONLY
 def test_fork_pools_that_do_not_fit_run_serially(td, monkeypatch):
     import multiprocessing as mp
-    from engine import worker_budget as WB
+    from daedalus.engine import worker_budget as WB
     monkeypatch.setattr(WB, 'budget_left', lambda: (1, 'test'))
 
     def boom(*a, **k):
@@ -395,7 +441,7 @@ def test_spawn_needs_plain_times_and_settles_settings(td):
 
 
 def test_auto_spawn_start_failure_falls_back(td, monkeypatch):
-    from engine import spawn_pool as SP
+    from daedalus.engine import spawn_pool as SP
 
     def broken(*a, **k):
         raise SP.SpawnWorkerError('no interpreter')

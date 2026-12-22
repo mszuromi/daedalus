@@ -22,7 +22,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from api.model import (                       # noqa: E402
+from daedalus.api.model import (                       # noqa: E402
     ModelBuilder, SpatialModelBuilder, TemporalModelBuilder,
     _BaseModelBuilder,
 )
@@ -41,7 +41,7 @@ def _spatial(BB, **kw):
             .parameter('D', default=1.0, domain='positive')
             .parameter('T', default=1.0, domain='positive')
             .set_action_text('phit*((Dt+mu-D*Laplacian)*phi) - T*phit^2')
-            .equation(lhs='(Dt+mu-D*Laplacian)*phi', rhs='0')
+            .mf_residual(lhs='(Dt+mu-D*Laplacian)*phi', rhs='0')
             .boundary('infinite').initial('stationary').build())
 
 
@@ -51,7 +51,7 @@ def _temporal(BB, **kw):
             .parameter('mu', default=1.0, domain='positive')
             .parameter('T', default=1.0, domain='positive')
             .set_action_text('xt*((Dt+mu)*x) - T*xt^2')
-            .equation(lhs='(Dt+mu)*x', rhs='0').build())
+            .mf_residual(lhs='(Dt+mu)*x', rhs='0').build())
 
 
 def test_spatial_forward_builder_equals_shim():
@@ -95,7 +95,7 @@ def test_temporal_rejects_spatial_field():
          .parameter('mu', default=1.0, domain='positive')
          .parameter('T', default=1.0, domain='positive')
          .set_action_text('phit*((Dt+mu)*phi) - T*phit^2')
-         .equation(lhs='(Dt+mu)*phi', rhs='0').build())
+         .mf_residual(lhs='(Dt+mu)*phi', rhs='0').build())
 
 
 def test_spatial_requires_spatial_field():
@@ -104,7 +104,7 @@ def test_spatial_requires_spatial_field():
          .parameter('mu', default=1.0, domain='positive')
          .parameter('T', default=1.0, domain='positive')
          .set_action_text('phit*((Dt+mu)*phi) - T*phit^2')
-         .equation(lhs='(Dt+mu)*phi', rhs='0').build())
+         .mf_residual(lhs='(Dt+mu)*phi', rhs='0').build())
 
 
 def test_serializer_phase1_round_trip():
@@ -114,19 +114,19 @@ def test_serializer_phase1_round_trip():
     import os
     import shutil
     import tempfile
-    from api.model_serialize import load_spec_from_file, render_model_file
+    from daedalus.api.model_serialize import load_spec_from_file, render_model_file
 
     root = os.path.join(os.path.dirname(__file__), '..')
 
     def emit(rel):
         return render_model_file(load_spec_from_file(os.path.join(root, rel)))
 
-    sp = emit('models/kpz_1d.model.py')               # spatial fixture
-    assert 'from api.model import SpatialModelBuilder' in sp
+    sp = emit('daedalus/models/kpz_1d.model.py')               # spatial fixture
+    assert 'from daedalus.api.model import SpatialModelBuilder' in sp
     assert 'SpatialModelBuilder(' in sp
 
-    tp = emit('models/linear_hawkes.model.py')        # temporal fixture
-    assert 'from api.model import TemporalModelBuilder' in tp
+    tp = emit('daedalus/models/linear_hawkes.model.py')        # temporal fixture
+    assert 'from daedalus.api.model import TemporalModelBuilder' in tp
     assert 'TemporalModelBuilder(' in tp
     # legacy indexed=True / indexed='matrix' must survive the round-trip
     # (regression guard: _emit_parameter once read a never-set 'type' key and
@@ -158,7 +158,7 @@ def _spatial_dyson(**dyson_calls):
          .parameter('D', default=1.0, domain='positive')
          .parameter('T', default=1.0, domain='positive')
          .set_action_text('phit*((Dt+mu-D*Laplacian)*phi) - T*phit^2')
-         .equation(lhs='(Dt+mu-D*Laplacian)*phi', rhs='0'))
+         .mf_residual(lhs='(Dt+mu-D*Laplacian)*phi', rhs='0'))
     if 'order' in dyson_calls:
         b = b.dyson_order(dyson_calls['order'])
     if 'D0' in dyson_calls:
@@ -220,7 +220,7 @@ def test_dyson_on_non_spatial_shim_raises():
          .parameter('mu', default=1.0, domain='positive')
          .parameter('T', default=1.0, domain='positive')
          .set_action_text('xt*((Dt+mu)*x) - T*xt^2')
-         .equation(lhs='(Dt+mu)*x', rhs='0')
+         .mf_residual(lhs='(Dt+mu)*x', rhs='0')
          .dyson_order(2).build())
 
 
@@ -230,7 +230,7 @@ def test_serializer_dyson_round_trip():
     both; and the rendered file BUILDS with the policy in model['spatial']."""
     import shutil
     import tempfile
-    from api.model_serialize import load_spec_from_file, render_model_file
+    from daedalus.api.model_serialize import load_spec_from_file, render_model_file
 
     spec = {
         'name': 'lin_diff_dyson',
